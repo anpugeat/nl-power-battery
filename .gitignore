@@ -64,3 +64,6 @@ desktop.ini
 # --- Live data ---
 !/live/
 !/live/*.csv
+
+# --- Tableau ---
+tableau/data/
