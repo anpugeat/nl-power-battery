@@ -1,0 +1,204 @@
+"""the dashboard's data. Turn the saved results into the CSV files that Tableau reads: one row per player, every time in Amsterdam clock time, and every number checked against the results the README shows.
+
+Run with:  python -m src.report.tableau
+"""
+import os
+from pathlib import Path
+
+import pandas as pd
+from dotenv import load_dotenv
+from sqlalchemy import create_engine
+
+import src.dispatch.battery as bat
+import src.report.writeup as wu
+
+OUT = "tableau/data"                          # where the CSV files go: written afresh on every run, and not in git
+LIVE = wu.LIVE                                # Step 9's public record
+TARGET = "price"                              # the column of forecasts that holds the real price
+PLAYERS = {                                   # each player of Step 7, and the name the dashboard shows
+    "perfect": "Perfect foresight",
+    "gbm": "My model",
+    "lear": "Textbook method",
+    "naive": "Same as last week",
+}
+LINES = {**PLAYERS, "perfect": "Real price"}  # the same four on the hourly charts, where perfect foresight is the real price
+FORECASTS = ("gbm", "lear", "naive")          # the players that are forecasts
+BASELINE = "naive"                            # the forecast every error is measured against
+WINDOW = 30                                   # a trend column looks back this many calendar days, the day itself included
+RUNGS = {                                     # each rung of Step 6's ladder, and the words the dashboard prints under its bar
+    "naive": "Same as last week",
+    "lags": "Past prices",
+    "+calendar": "+ calendar",
+    "+load": "+ load forecast",
+    "+weather": "+ weather forecast",
+}
+TZ = "Europe/Amsterdam"
+CLOSE_HOUR = 12                               # bidding for a delivery day ends at this hour on the day before, as in Step 9
+SCORED = ("mae_gbm", "mae_naive", "hits_gbm", "hits_naive", "profit_perfect", "profit_gbm", "profit_naive")  # a live day's marks
+DATES = ("day", "month", "delivery_date")     # columns written as a date. Every other moment is written with its time
+CLOSE = 1e-6                                  # two averages closer than this are the same average
+
+
+def hourly_table(forecasts):
+    """One row per hour and player: what the player forecast, the real price, the error, and all three forecasts again for the hover box."""
+    hours, price = forecasts.index, forecasts[TARGET]
+    off = (forecasts[BASELINE] - price).abs()                  # how far off same-as-last-week was, for the error against it
+    parts = []
+    for name, label in LINES.items():
+        seen = forecasts[TARGET if name == "perfect" else name]
+        part = pd.DataFrame({"time": hours, "day": hours.normalize(), "month": hours.to_period("M").to_timestamp(),
+                             "hour": hours.hour, "player": name, "player_name": label,
+                             "forecast": seen.to_numpy(), "price": price.to_numpy()})
+        marked = name in FORECASTS                             # the real price is not a forecast, so it has no error
+        part["error"] = (seen - price).to_numpy() if marked else float("nan")
+        part["abs_error"] = (seen - price).abs().to_numpy() if marked else float("nan")
+        part["abs_error_naive"] = off.to_numpy() if marked else float("nan")
+        for other in FORECASTS:
+            part[f"forecast_{other}"] = forecasts[other].to_numpy()
+        parts.append(part)
+    return pd.concat(parts).sort_values("time", kind="stable").reset_index(drop=True)
+
+def trends(profits, forecasts, window=WINDOW):
+    """The three trend columns, each as a table of days by players, worked out over the `window` calendar days that end on each day."""
+    span = f"{window}D"
+    earned = profits[list(PLAYERS)].rolling(span).sum()
+    played = profits[BASELINE].rolling(span).count()
+    errors = forecasts[list(FORECASTS)].sub(forecasts[TARGET], axis=0).abs()
+    off = errors.groupby(errors.index.normalize()).sum().reindex(profits.index).rolling(span).sum()
+    found = {"capture_30d": earned.div(earned["perfect"], axis=0),         # the share of the perfect profit
+             "per_year_30d": earned.div(played, axis=0) * 365,             # the average day played, times 365, as in the write-up
+             "rmae_30d": off.div(off[BASELINE], axis=0).reindex(columns=list(PLAYERS))}   # the error against same-as-last-week's
+    full = profits.index >= profits.index[0] + pd.Timedelta(days=window - 1)   # before this the window is not yet full
+    return {name: table[full].reindex(profits.index) for name, table in found.items()}
+
+def daily_table(profits, forecasts, window=WINDOW):
+    """One row per test day and player: the day's profit, all four profits again for the hover box, and the trend columns."""
+    trend = trends(profits, forecasts, window)
+    parts = []
+    for name, label in PLAYERS.items():
+        part = pd.DataFrame({"day": profits.index, "player": name, "player_name": label, "profit": profits[name].to_numpy()})
+        for other in PLAYERS:
+            part[f"profit_{other}"] = profits[other].to_numpy()
+        for column, table in trend.items():
+            part[column] = table[name].to_numpy()
+        parts.append(part)
+    return pd.concat(parts).sort_values("day", kind="stable").reset_index(drop=True)
+
+def ladder_table(ablation):
+    """One row per rung of Step 6's ladder, in its order: the clue it adds, in the dashboard's words, and the error with it."""
+    assert list(ablation.index) == list(RUNGS), "the ladder is not naive and the four rungs in order"
+    kinds = ["baseline", *["step"] * (len(RUNGS) - 2), "model"]    # which colour the bar takes: green, grey or blue
+    return pd.DataFrame({"rung": range(1, len(RUNGS) + 1), "clue": list(RUNGS.values()),
+                         "mae": ablation["mae"].to_numpy(), "kind": kinds})
+
+def auction_close(days):
+    """The moment bidding for each delivery day ends: 12:00 Amsterdam time on the day before. Step 9 marks a day by the same rule."""
+    return (pd.DatetimeIndex(days) - pd.Timedelta(days=1) + pd.Timedelta(hours=CLOSE_HOUR)).tz_localize(TZ)
+
+
+def read_live(folder=LIVE):
+    """Step 9's record as it stands: the moment each written day was made, and the scoreboard. Both are empty before the first day."""
+    base = Path(folder)
+    files = sorted(base.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].csv"))
+    made = pd.Series([pd.read_csv(file, usecols=["made_at"])["made_at"].iloc[0] for file in files],
+                     index=pd.DatetimeIndex([file.stem for file in files], name="delivery_date"), dtype="object")
+    path = base / "scores.csv"
+    if not path.exists():
+        return made, pd.DataFrame(index=pd.DatetimeIndex([], name="delivery_date"))
+    return made, pd.read_csv(path, index_col="delivery_date", parse_dates=True)
+
+
+def live_table(made, scores):
+    """One row per day from the first live day to the last: when its forecast was made, the minutes it had to spare, and its marks once it has them. A morning with no forecast is a row too."""
+    if made.empty:
+        return pd.DataFrame(columns=["delivery_date", "made_at", "minutes_to_spare", "written", "on_time", *SCORED])
+    days = pd.date_range(made.index.min(), made.index.max(), freq="D", name="delivery_date")
+    moment = pd.to_datetime(made, utc=True).reindex(days)
+    spare = pd.Series(auction_close(days).tz_convert("UTC") - pd.DatetimeIndex(moment), index=days).dt.total_seconds() / 60
+    table = pd.DataFrame({"made_at": moment.dt.tz_convert(TZ).dt.tz_localize(None), "minutes_to_spare": spare.round(2),
+                          "written": moment.notna(), "on_time": spare > 0}, index=days)
+    return table.join(scores.reindex(columns=list(SCORED))).reset_index()
+
+def faults(tables, results, scores):
+    """The ways the tables fail to match the saved results, as a list of phrases. An empty list means none."""
+    daily, hourly, live = tables["daily.csv"], tables["hourly.csv"], tables["live.csv"]
+    found = []
+    if daily.duplicated(["day", "player"]).any() or (daily.groupby("day")["player"].nunique() != len(PLAYERS)).any():
+        found.append("daily.csv does not have each day once for each player")
+    if daily["profit"].isna().any():
+        found.append("daily.csv has a blank profit")
+    for name in PLAYERS:
+        total, saved = daily.loc[daily["player"] == name, "profit"].sum(), results["battery"].loc[name, "profit"]
+        if abs(total - saved) > wu.SLACK:
+            found.append(f"{name} earned EUR {total:,.2f} in daily.csv and EUR {saved:,.2f} in reports/battery_scores.csv. "
+                         "Rerun Step 7's command")
+    if hourly.duplicated(["time", "player"]).any() or (hourly.groupby(["day", "player"]).size() != 24).any():
+        found.append("hourly.csv does not have 24 hours for each day and player")
+    if set(hourly["day"]) != set(daily["day"]):
+        found.append("hourly.csv and daily.csv do not cover the same days. Rerun Step 7's command")
+    for name in FORECASTS:
+        error, saved = hourly.loc[hourly["player"] == name, "abs_error"].mean(), results["model"].loc[name, "mae"]
+        if abs(error - saved) > CLOSE:
+            found.append(f"{name} has an average error of {error:.3f} in hourly.csv and {saved:.3f} in reports/model_scores.csv. "
+                         "Rerun Step 6's command, then Step 7's")
+    marked = live.set_index("delivery_date").reindex(scores.index)
+    if len(scores) and not (marked["written"].eq(True) & marked["on_time"].eq(scores["on_time"])).all():
+        found.append(f"{LIVE}/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time")
+    return found
+
+
+def as_text(table):
+    """The table with its moments as text that Tableau reads without being told: 2026-03-14 for a day, 2026-03-14 13:00:00 for a time."""
+    out = table.copy()
+    for column in out.columns:
+        if pd.api.types.is_datetime64_any_dtype(out[column]):
+            out[column] = out[column].dt.strftime("%Y-%m-%d" if column in DATES else "%Y-%m-%d %H:%M:%S")
+    return out
+
+
+def save(tables, folder=OUT):
+    """Write each table as a CSV file with no index column, making the folder when it is missing. Returns one line per file."""
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    lines = []
+    for name, table in tables.items():
+        as_text(table).to_csv(Path(folder) / name, index=False, lineterminator="\n")
+        lines.append(f"saved {Path(folder) / name} with {len(table):,} rows")
+    return lines
+
+
+def export(results, profits, forecasts, made, scores, folder=OUT):
+    """Build the four tables, check them against the saved results, and only then write them. Returns one line per file."""
+    tables = {"daily.csv": daily_table(profits, forecasts), "hourly.csv": hourly_table(forecasts),
+              "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores)}
+    wrong = faults(tables, results, scores)
+    assert not wrong, "the export does not match the saved results:\n  " + "\n  ".join(wrong)
+    return save(tables, folder)
+
+def main():
+    load_dotenv()
+    gaps = wu.missing()
+    assert not gaps, "results are missing. Run the earlier commands first:\n  " + "\n  ".join(gaps)
+    engine = create_engine(os.environ["DATABASE_URL"])
+    results = wu.read_results()
+    profits = wu.read_profits(engine)
+    wrong = wu.disagreements(results, profits)
+    assert not wrong, "the saved results do not belong together:\n  " + "\n  ".join(wrong)
+    forecasts = bat.read_forecasts(engine)
+    needed = [TARGET, *FORECASTS]
+    assert set(needed) <= set(forecasts.columns), f"forecasts has no column called: {sorted(set(needed) - set(forecasts.columns))}"
+    assert forecasts[needed].notna().all().all(), "blank values in forecasts"
+    assert (forecasts.groupby(forecasts.index.normalize()).size() == 24).all(), "a day in forecasts does not have 24 rows"
+    made, scores = read_live()
+
+    print(f"note: {len(profits)} test days, from {profits.index[0].date()} to {profits.index[-1].date()}")
+    if len(made):
+        print(f"note: the live record in {LIVE}/ has {len(made)} days, from {made.index[0].date()} to {made.index[-1].date()}, "
+              f"and {len(scores)} of them are marked")
+    else:
+        print(f"note: no live record in {LIVE}/ yet, so live.csv has its headings and no rows")
+    for line in export(results, profits, forecasts, made, scores):
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

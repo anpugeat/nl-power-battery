@@ -1,0 +1,267 @@
+import pandas as pd
+import pytest
+
+import src.report.tableau as tab
+
+SPRING, AUTUMN = "2025-03-30", "2025-10-26"      # the two days of 2025 on which the Amsterdam clock changes
+
+
+def make_forecasts(start="2025-03-01", days=40, missing=()):
+    """Hourly prices with three forecasts whose errors are known exactly: my model is 2 EUR too high in every hour, the textbook method 4 too low and same-as-last-week 10 too high."""
+    hours = pd.date_range(start, periods=days * 24, freq="h", name="delivery_time")
+    hours = hours[~hours.normalize().isin(pd.to_datetime(list(missing)))]
+    price = pd.Series(40.0 + hours.hour + hours.day, index=hours)
+    return pd.DataFrame({"price": price, "naive": price + 10, "lear": price - 4, "gbm": price + 2})
+
+
+def test_every_hour_has_a_row_for_each_player_and_a_clock_change_day_has_24_hours_like_any_other():
+    forecasts = pd.concat([make_forecasts(SPRING, days=2), make_forecasts(AUTUMN, days=2)])
+    table = tab.hourly_table(forecasts)
+    assert len(table) == 4 * 24 * 4 and not table.duplicated(["time", "player"]).any()
+    assert (table.groupby(["day", "player"]).size() == 24).all()
+    assert list(table["player"].head(4)) == ["perfect", "gbm", "lear", "naive"]
+    first = table.iloc[0]
+    assert (first["time"], first["day"], first["month"], first["hour"]) == (
+        pd.Timestamp(SPRING), pd.Timestamp(SPRING), pd.Timestamp("2025-03-01"), 0)
+    assert sorted(table.loc[table["day"] == pd.Timestamp(AUTUMN), "hour"].unique()) == list(range(24))
+
+
+def test_perfect_foresight_is_the_real_price_and_has_no_error():
+    table = tab.hourly_table(make_forecasts(days=3))
+    real = table[table["player"] == "perfect"]
+    assert (real["player_name"] == "Real price").all() and (real["forecast"] == real["price"]).all()
+    assert real[["error", "abs_error", "abs_error_naive"]].isna().all().all()
+    assert table.loc[table["player"] != "perfect", ["error", "abs_error", "abs_error_naive"]].notna().all().all()
+
+
+def test_an_error_is_the_forecast_minus_the_price_and_every_row_carries_all_three_forecasts():
+    table = tab.hourly_table(make_forecasts(days=3))
+    errors = table.groupby("player")[["error", "abs_error", "abs_error_naive"]].mean()
+    assert errors.loc["gbm"].tolist() == [2, 2, 10] and errors.loc["lear"].tolist() == [-4, 4, 10]
+    assert errors.loc["naive"].tolist() == [10, 10, 10]
+    names = table.drop_duplicates("player").set_index("player")["player_name"]
+    assert names[["gbm", "lear", "naive"]].tolist() == ["My model", "Textbook method", "Same as last week"]
+    for name in ("gbm", "lear", "naive"):                      # the hover box reads these from whichever row is under the pointer
+        assert (table.groupby("time")[f"forecast_{name}"].nunique() == 1).all()
+        assert (table.loc[table["player"] == name, f"forecast_{name}"] == table.loc[table["player"] == name, "forecast"]).all()
+
+def make_profits(forecasts=None):
+    """Daily profits in round numbers, for the days of the forecasts: perfect foresight earns 100 EUR every day, my model 80, the textbook method 70 and same-as-last-week 50."""
+    days = (make_forecasts() if forecasts is None else forecasts).index.normalize().unique().rename("delivery_date")
+    return pd.DataFrame({"perfect": 100.0, "gbm": 80.0, "lear": 70.0, "naive": 50.0}, index=days)
+
+
+def test_the_trend_columns_can_be_checked_by_hand():
+    forecasts = make_forecasts()
+    trend = tab.trends(make_profits(forecasts), forecasts)
+    last = {name: table.iloc[-1] for name, table in trend.items()}
+    assert last["capture_30d"].tolist() == [1.0, 0.8, 0.7, 0.5]
+    assert last["per_year_30d"].tolist() == [36500.0, 29200.0, 25550.0, 18250.0]
+    assert pd.isna(last["rmae_30d"]["perfect"])
+    assert last["rmae_30d"][["gbm", "lear", "naive"]].tolist() == pytest.approx([0.2, 0.4, 1.0])
+    for table in trend.values():                               # 40 days: the first 29 have no full window behind them
+        assert table.iloc[:29].isna().all().all() and table.iloc[29:][["gbm", "lear", "naive"]].notna().all().all()
+
+
+def test_the_30_day_share_looks_back_and_never_forward():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    lucky = profits.copy()
+    lucky.loc["2025-04-05", "gbm"] = 100.0                     # day 36 of 40: my model has one perfect day
+    before, after = tab.trends(profits, forecasts)["capture_30d"]["gbm"], tab.trends(lucky, forecasts)["capture_30d"]["gbm"]
+    assert after.loc[:"2025-04-04"].equals(before.loc[:"2025-04-04"])
+    assert after.loc["2025-04-05":].tolist() == pytest.approx([(29 * 80 + 100) / 3000] * 5)
+
+
+def test_a_window_is_30_days_of_the_calendar_even_when_a_day_is_missing():
+    forecasts = make_forecasts(missing=["2025-03-20"])
+    trend = tab.trends(make_profits(forecasts), forecasts)
+    assert trend["capture_30d"]["gbm"].first_valid_index() == pd.Timestamp("2025-03-30")
+    assert trend["capture_30d"].loc["2025-03-30", "gbm"] == 0.8    # 29 days played out of 30, and the share is unchanged
+    assert trend["per_year_30d"].loc["2025-03-30", "gbm"] == 29200.0   # the average day, times 365
+
+def test_every_day_appears_once_for_each_player():
+    forecasts = make_forecasts(missing=["2025-03-20"])
+    table = tab.daily_table(make_profits(forecasts), forecasts)
+    assert len(table) == 39 * 4 and not table.duplicated(["day", "player"]).any()
+    assert table["day"].is_monotonic_increasing and table["player"].tolist() == ["perfect", "gbm", "lear", "naive"] * 39
+    assert pd.Timestamp("2025-03-20") not in set(table["day"])
+    assert list(table.columns) == ["day", "player", "player_name", "profit", "profit_perfect", "profit_gbm", "profit_lear",
+                                   "profit_naive", "capture_30d", "per_year_30d", "rmae_30d"]
+    assert table.drop_duplicates("player")["player_name"].tolist() == ["Perfect foresight", "My model", "Textbook method",
+                                                                       "Same as last week"]
+
+
+def test_the_repeated_columns_carry_the_same_four_profits_on_all_four_rows_of_a_day():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    profits["gbm"] = 60.0 + pd.Series(range(40), index=profits.index)      # a different profit every day
+    table = tab.daily_table(profits, forecasts)
+    for name in ("perfect", "gbm", "lear", "naive"):
+        assert (table.groupby("day")[f"profit_{name}"].nunique() == 1).all()
+        assert (table.loc[table["player"] == name, f"profit_{name}"] == table.loc[table["player"] == name, "profit"]).all()
+    mine = table[table["player"] == "gbm"]
+    assert mine["profit"].sum() == profits["gbm"].sum()
+    assert mine["profit"].sum() / mine["day"].nunique() * 365 == profits["gbm"].sum() / 40 * 365   # the README's profit a year
+    assert mine["capture_30d"].iloc[-1] == pytest.approx(profits["gbm"].iloc[-30:].sum() / 3000)
+
+def make_ladder():
+    """Step 6's ladder as reports/ablation_scores.csv holds it, in round numbers."""
+    return pd.DataFrame({"mae": [40.0, 30.0, 29.0, 28.0, 14.0], "rmae": [1.0, 0.75, 0.725, 0.7, 0.35]},
+                        index=pd.Index(["naive", "lags", "+calendar", "+load", "+weather"], name="clues"))
+
+
+def test_the_ladder_keeps_its_order_and_takes_the_dashboards_words():
+    table = tab.ladder_table(make_ladder())
+    assert table["rung"].tolist() == [1, 2, 3, 4, 5] and table["mae"].tolist() == [40.0, 30.0, 29.0, 28.0, 14.0]
+    assert table["clue"].tolist() == ["Same as last week", "Past prices", "+ calendar", "+ load forecast", "+ weather forecast"]
+    assert table["kind"].tolist() == ["baseline", "step", "step", "step", "model"]
+
+
+def test_a_ladder_with_a_rung_out_of_place_is_refused():
+    with pytest.raises(AssertionError, match="in order"):
+        tab.ladder_table(make_ladder().iloc[[0, 2, 1, 3, 4]])
+
+def make_live():
+    """Four delivery days across the weekend the clocks go back: one forecast made at 09:45 Amsterdam time, one morning with no forecast, one made at 12:30, after the auction closed, and one made at 10:15 and not marked yet."""
+    days = pd.DatetimeIndex(["2026-10-24", "2026-10-26", "2026-10-27"], name="delivery_date")
+    made = pd.Series(["2026-10-23T07:45:00Z", "2026-10-25T11:30:00Z", "2026-10-26T09:15:00Z"], index=days)
+    scores = pd.DataFrame({"made_at": made.iloc[:2], "on_time": [True, False], "mae_gbm": [10.0, 12.0], "mae_naive": [20.0, 18.0],
+                           "hits_gbm": [0.75, 0.5], "hits_naive": [0.5, 0.5], "profit_perfect": [200.0, 180.0],
+                           "profit_gbm": [150.0, 90.0], "profit_naive": [90.0, 100.0]}, index=days[:2])
+    return made, scores
+
+
+def test_bidding_ends_at_noon_the_day_before_in_summer_and_in_winter():
+    close = tab.auction_close(pd.DatetimeIndex(["2026-07-02", "2026-01-15"]))
+    assert close[0] == pd.Timestamp("2026-07-01 10:00", tz="UTC") and close[1] == pd.Timestamp("2026-01-14 11:00", tz="UTC")
+
+
+def test_the_minutes_to_spare_are_counted_to_noon_in_amsterdam_on_the_day_before():
+    table = tab.live_table(*make_live()).set_index("delivery_date")
+    assert table["minutes_to_spare"].tolist()[0] == 135.0 and table["minutes_to_spare"].tolist()[2:] == [-30.0, 105.0]
+    assert table.loc["2026-10-24", "made_at"] == pd.Timestamp("2026-10-23 09:45")      # summer time, two hours ahead of UTC
+    assert table.loc["2026-10-27", "made_at"] == pd.Timestamp("2026-10-26 10:15")      # winter time, one hour ahead
+
+
+def test_a_morning_with_no_forecast_is_a_row_too_and_a_late_forecast_is_not_on_time():
+    table = tab.live_table(*make_live())
+    assert table["delivery_date"].tolist() == list(pd.date_range("2026-10-24", "2026-10-27"))
+    assert table["written"].tolist() == [True, False, True, True] and table["on_time"].tolist() == [True, False, False, True]
+    skipped = table.iloc[1]
+    assert pd.isna(skipped["made_at"]) and pd.isna(skipped["minutes_to_spare"])
+
+
+def test_a_marked_day_carries_its_marks_and_an_unmarked_day_has_blanks():
+    table = tab.live_table(*make_live()).set_index("delivery_date")
+    assert table.loc["2026-10-24", list(tab.SCORED)].tolist() == [10.0, 20.0, 0.75, 0.5, 200.0, 150.0, 90.0]
+    assert table.loc[["2026-10-25", "2026-10-27"], list(tab.SCORED)].isna().all().all()
+    assert list(table.columns) == ["made_at", "minutes_to_spare", "written", "on_time", *tab.SCORED]
+
+
+def test_the_record_is_read_as_step_9_wrote_it_and_is_empty_before_the_first_day(tmp_path):
+    made, scores = tab.read_live(tmp_path / "live")
+    assert made.empty and scores.empty
+    table = tab.live_table(made, scores)
+    assert len(table) == 0 and list(table.columns) == ["delivery_date", "made_at", "minutes_to_spare", "written", "on_time", *tab.SCORED]
+
+    wanted_made, wanted_scores = make_live()
+    (tmp_path / "live").mkdir()
+    (tmp_path / "live/README.md").write_text("a note for visitors\n")
+    for day, moment in wanted_made.items():                    # a page as Step 9's write_day saves it
+        hours = pd.date_range(day, periods=24, freq="h", name="delivery_time")
+        page = pd.DataFrame({"gbm": 50.0, "naive": 60.0, "gbm_plan": 0.0, "naive_plan": 0.0}, index=hours)
+        page.assign(made_at=moment).to_csv(tmp_path / f"live/{day:%Y-%m-%d}.csv")
+    wanted_scores.to_csv(tmp_path / "live/scores.csv")
+    made, scores = tab.read_live(tmp_path / "live")
+    assert made.tolist() == wanted_made.tolist() and made.index.equals(wanted_made.index)
+    assert tab.live_table(made, scores).equals(tab.live_table(wanted_made, wanted_scores))
+
+def make_results(profits, forecasts):
+    """The saved results the export reads, in agreement with the profits and the forecasts."""
+    errors = forecasts[["naive", "lear", "gbm"]].sub(forecasts["price"], axis=0).abs().mean()
+    return {"ablation": make_ladder(), "model": pd.DataFrame({"mae": errors}).rename_axis("forecast"),
+            "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player")}
+
+
+def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_path):
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    results = make_results(profits, forecasts)
+    results["battery"].loc["gbm", "profit"] += 1.0             # as if Step 7's file came from another run
+    results["model"].loc["lear", "mae"] = 5.0                  # and Step 6's file from yet another
+    with pytest.raises(AssertionError) as stopped:
+        tab.export(results, profits, forecasts, *make_live(), folder=tmp_path / "data")
+    assert "gbm earned EUR 3,200.00 in daily.csv and EUR 3,201.00 in reports/battery_scores.csv" in str(stopped.value)
+    assert "lear has an average error of 4.000 in hourly.csv and 5.000 in reports/model_scores.csv" in str(stopped.value)
+    assert not (tmp_path / "data").exists()
+
+
+def make_tables(profits, forecasts, made, scores):
+    """The tables the checks look at, by file name."""
+    return {"daily.csv": tab.daily_table(profits, forecasts), "hourly.csv": tab.hourly_table(forecasts),
+            "live.csv": tab.live_table(made, scores)}
+
+
+def test_a_table_with_a_hole_in_it_is_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    good = make_tables(profits, forecasts, made, scores)
+    assert tab.faults(good, make_results(profits, forecasts), scores) == []
+    blank = profits.copy()
+    blank.iloc[3, 1] = float("nan")
+    broken = {
+        "daily.csv does not have each day once for each player": (profits, {**good, "daily.csv": good["daily.csv"].iloc[1:]}),
+        "daily.csv has a blank profit": (blank, {**good, "daily.csv": tab.daily_table(blank, forecasts)}),
+        "hourly.csv does not have 24 hours for each day and player": (profits, {**good, "hourly.csv": good["hourly.csv"].iloc[:-1]}),
+        "hourly.csv and daily.csv do not cover the same days. Rerun Step 7's command": (
+            profits, {**good, "hourly.csv": tab.hourly_table(make_forecasts(days=41))}),
+    }
+    for phrase, (earned, tables) in broken.items():
+        assert phrase in tab.faults(tables, make_results(earned, forecasts), scores)
+
+
+def test_a_live_mark_that_disagrees_with_its_file_is_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    results = make_results(profits, forecasts)
+    made, scores = make_live()
+    phrase = "live/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time"
+    late = scores.copy()
+    late.loc["2026-10-26", "on_time"] = True                   # the file says 12:30, half an hour after the auction closed
+    assert tab.faults(make_tables(profits, forecasts, made, scores), results, late) == [phrase]
+    lost = made.drop(pd.Timestamp("2026-10-26"))               # the mark is there, and the file it was made from is not
+    assert tab.faults(make_tables(profits, forecasts, lost, scores), results, scores) == [phrase]
+
+
+def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    lines = tab.export(make_results(profits, forecasts), profits, forecasts, *make_live(), folder=tmp_path / "new" / "data")
+    folder = tmp_path / "new" / "data"                         # a fresh copy of the repository has no such folder
+    assert sorted(path.name for path in folder.iterdir()) == ["daily.csv", "hourly.csv", "ladder.csv", "live.csv"]
+    assert lines[0] == f"saved {folder / 'daily.csv'} with 160 rows" and lines[1].endswith("hourly.csv with 3,840 rows")
+    daily = (folder / "daily.csv").read_text().splitlines()
+    assert daily[0].startswith("day,player,player_name,profit,profit_perfect,")
+    assert daily[1] == "2025-03-01,perfect,Perfect foresight,100.0,100.0,80.0,70.0,50.0,,,"
+    assert daily[2] == "2025-03-01,gbm,My model,80.0,100.0,80.0,70.0,50.0,,,"
+    assert daily[-1] == "2025-04-09,naive,Same as last week,50.0,100.0,80.0,70.0,50.0,0.5,18250.0,1.0"
+    hourly = (folder / "hourly.csv").read_text().splitlines()
+    assert hourly[1] == "2025-03-01 00:00:00,2025-03-01,2025-03-01,0,perfect,Real price,41.0,41.0,,,,43.0,37.0,51.0"
+    assert hourly[2] == "2025-03-01 00:00:00,2025-03-01,2025-03-01,0,gbm,My model,43.0,41.0,2.0,2.0,10.0,43.0,37.0,51.0"
+    live = (folder / "live.csv").read_text().splitlines()
+    assert live[1] == "2026-10-24,2026-10-23 09:45:00,135.0,True,True,10.0,20.0,0.75,0.5,200.0,150.0,90.0"
+    assert live[2] == "2026-10-25,,,False,False,,,,,,,"
+    assert (folder / "ladder.csv").read_text().splitlines()[:2] == ["rung,clue,mae,kind", "1,Same as last week,40.0,baseline"]
+
+
+def test_a_second_run_writes_the_same_files(tmp_path):
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    results = make_results(profits, forecasts)
+    tab.export(results, profits, forecasts, *make_live(), folder=tmp_path)
+    first = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    (tmp_path / "live.csv").write_text("something older\n")
+    tab.export(results, profits, forecasts, *make_live(), folder=tmp_path)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == first
