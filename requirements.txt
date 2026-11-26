@@ -45,6 +45,7 @@ Pygments==2.21.0
 pyparsing==3.3.3
 pytest==9.2.0
 python-dateutil==2.9.0.post0
+epftoolbox @ git+https://github.com/jeslago/epftoolbox.git@47d6e0629f65ebd19d3c12cb5689dbad0c2ea078
 python-dotenv==1.2.4
 pytz==2026.6
 requests==2.34.2
