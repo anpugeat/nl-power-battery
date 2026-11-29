@@ -1,15 +1,11 @@
 name: daily-forecast
 
 on:
-  schedule:                          # four alarms before the auction closes at 12:00
+  schedule:                          # UTC. In winter: 09:45, 10:15, 10:45 and 11:15 Amsterdam time
+    - cron: "45 8 * * *"
+    - cron: "15 9 * * *"
     - cron: "45 9 * * *"
-      timezone: "Europe/Amsterdam"
     - cron: "15 10 * * *"
-      timezone: "Europe/Amsterdam"
-    - cron: "45 10 * * *"
-      timezone: "Europe/Amsterdam"
-    - cron: "15 11 * * *"
-      timezone: "Europe/Amsterdam"
   workflow_dispatch:                 # adds a "Run workflow" button on the Actions page
 
 permissions:
