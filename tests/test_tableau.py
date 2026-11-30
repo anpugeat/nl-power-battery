@@ -51,6 +51,20 @@ def make_profits(forecasts=None):
     return pd.DataFrame({"perfect": 100.0, "gbm": 80.0, "lear": 70.0, "naive": 50.0}, index=days)
 
 
+def make_plans(forecasts=None, profits=None):
+    """Hourly plans as Step 7 saves them, which earn exactly the profits of make_profits: each player buys 1 MW at 03:00, and sells at 18:00 as much as brings the day to its profit. No real battery could do that, and the export does not ask."""
+    forecasts = make_forecasts() if forecasts is None else forecasts
+    profits = make_profits(forecasts) if profits is None else profits
+    hours, price = forecasts.index, forecasts["price"]
+    cost = price[hours.hour == 3].to_numpy()                   # what each day's one purchase costs
+    plans = pd.DataFrame({"price": price})
+    for name in profits.columns:
+        plans[name] = 0.0
+        plans.loc[hours.hour == 3, name] = -1.0
+        plans.loc[hours.hour == 18, name] = (profits[name].to_numpy() + cost) / price[hours.hour == 18].to_numpy()
+    return plans
+
+
 def test_the_trend_columns_can_be_checked_by_hand():
     forecasts = make_forecasts()
     trend = tab.trends(make_profits(forecasts), forecasts)
@@ -104,6 +118,22 @@ def test_the_repeated_columns_carry_the_same_four_profits_on_all_four_rows_of_a_
     assert mine["profit"].sum() == profits["gbm"].sum()
     assert mine["profit"].sum() / mine["day"].nunique() * 365 == profits["gbm"].sum() / 40 * 365   # the README's profit a year
     assert mine["capture_30d"].iloc[-1] == pytest.approx(profits["gbm"].iloc[-30:].sum() / 3000)
+
+def test_every_hour_of_a_plan_has_a_row_for_each_player_and_a_shade_for_its_cell():
+    table = tab.plans_table(make_plans(make_forecasts(days=2)))
+    assert len(table) == 2 * 24 * 4 and (table.groupby(["day", "player"]).size() == 24).all()
+    assert list(table.columns) == ["time", "day", "hour", "player", "player_name", "price", "output_mw", "action", "shade", "cash",
+                                   "action_text"]
+    assert list(table["player"].head(4)) == ["perfect", "gbm", "lear", "naive"]
+    assert list(table["player_name"].head(4)) == ["Perfect foresight", "My model", "Textbook method", "Same as last week"]
+    assert set(table["shade"]) == {"idle", *[f"{name} {action}" for name in tab.PLAYERS for action in ("buy", "sell")]}
+    mine = table[(table["player"] == "gbm") & (table["day"] == pd.Timestamp("2025-03-01"))].set_index("hour")
+    assert mine.loc[0, ["price", "output_mw", "action", "shade", "cash", "action_text"]].tolist() == [41.0, 0.0, "idle", "idle", 0.0, "Idle"]
+    assert mine.loc[3, ["price", "output_mw", "action", "shade", "cash", "action_text"]].tolist() == [
+        44.0, -1.0, "buy", "gbm buy", -44.0, "Buys 1.00 MW"]
+    assert mine.loc[18, ["action", "shade", "action_text"]].tolist() == ["sell", "gbm sell", "Sells 2.10 MW"]   # (80 + 44) / 59 MW
+    assert (mine["action"] == "idle").sum() == 22 and mine["cash"].sum() == pytest.approx(80.0)     # the day's cells add up to its profit
+
 
 def make_ladder():
     """Step 6's ladder as reports/ablation_scores.csv holds it, in round numbers."""
@@ -191,7 +221,7 @@ def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_pat
     results["battery"].loc["gbm", "profit"] += 1.0             # as if Step 7's file came from another run
     results["model"].loc["lear", "mae"] = 5.0                  # and Step 6's file from yet another
     with pytest.raises(AssertionError) as stopped:
-        tab.export(results, profits, forecasts, *make_live(), folder=tmp_path / "data")
+        tab.export(results, profits, forecasts, make_plans(forecasts, profits), *make_live(), folder=tmp_path / "data")
     assert "gbm earned EUR 3,200.00 in daily.csv and EUR 3,201.00 in reports/battery_scores.csv" in str(stopped.value)
     assert "lear has an average error of 4.000 in hourly.csv and 5.000 in reports/model_scores.csv" in str(stopped.value)
     assert not (tmp_path / "data").exists()
@@ -200,7 +230,7 @@ def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_pat
 def make_tables(profits, forecasts, made, scores):
     """The tables the checks look at, by file name."""
     return {"daily.csv": tab.daily_table(profits, forecasts), "hourly.csv": tab.hourly_table(forecasts),
-            "live.csv": tab.live_table(made, scores)}
+            "live.csv": tab.live_table(made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, profits))}
 
 
 def test_a_table_with_a_hole_in_it_is_named():
@@ -217,9 +247,27 @@ def test_a_table_with_a_hole_in_it_is_named():
         "hourly.csv does not have 24 hours for each day and player": (profits, {**good, "hourly.csv": good["hourly.csv"].iloc[:-1]}),
         "hourly.csv and daily.csv do not cover the same days. Rerun Step 7's command": (
             profits, {**good, "hourly.csv": tab.hourly_table(make_forecasts(days=41))}),
+        "plans.csv does not have 24 hours for each day and player": (profits, {**good, "plans.csv": good["plans.csv"].iloc[:-1]}),
+        "plans.csv and daily.csv do not cover the same days. Rerun Step 7's command": (
+            profits, {**good, "plans.csv": tab.plans_table(make_plans(make_forecasts(days=41)))}),
+        "plans.csv and hourly.csv do not hold the same real price for every hour. Rerun Step 7's command": (
+            profits, {**good, "plans.csv": tab.plans_table(make_plans(forecasts + 1.0, profits))}),
     }
     for phrase, (earned, tables) in broken.items():
         assert phrase in tab.faults(tables, make_results(earned, forecasts), scores)
+
+
+def test_plans_that_earn_another_profit_than_the_day_shows_are_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    richer = profits.copy()
+    richer.loc["2025-03-05", "lear"] += 25.0                   # as if battery_plans came from another run than battery_profits
+    tables = {**make_tables(profits, forecasts, made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, richer))}
+    assert tab.faults(tables, make_results(profits, forecasts), scores) == [
+        "lear earned EUR 95.00 on 2025-03-05 in plans.csv and EUR 70.00 in daily.csv (days and players that differ: 1). "
+        "Rerun Step 7's command",
+        "lear earned EUR 2,825.00 in plans.csv and EUR 2,800.00 in reports/battery_scores.csv. Rerun Step 7's command"]
 
 
 def test_a_live_mark_that_disagrees_with_its_file_is_named():
@@ -238,10 +286,12 @@ def test_a_live_mark_that_disagrees_with_its_file_is_named():
 def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     forecasts = make_forecasts()
     profits = make_profits(forecasts)
-    lines = tab.export(make_results(profits, forecasts), profits, forecasts, *make_live(), folder=tmp_path / "new" / "data")
+    lines = tab.export(make_results(profits, forecasts), profits, forecasts, make_plans(forecasts, profits), *make_live(),
+                       folder=tmp_path / "new" / "data")
     folder = tmp_path / "new" / "data"                         # a fresh copy of the repository has no such folder
-    assert sorted(path.name for path in folder.iterdir()) == ["daily.csv", "hourly.csv", "ladder.csv", "live.csv"]
+    assert sorted(path.name for path in folder.iterdir()) == ["daily.csv", "hourly.csv", "ladder.csv", "live.csv", "plans.csv"]
     assert lines[0] == f"saved {folder / 'daily.csv'} with 160 rows" and lines[1].endswith("hourly.csv with 3,840 rows")
+    assert lines[4] == f"saved {folder / 'plans.csv'} with 3,840 rows"
     daily = (folder / "daily.csv").read_text().splitlines()
     assert daily[0].startswith("day,player,player_name,profit,profit_perfect,")
     assert daily[1] == "2025-03-01,perfect,Perfect foresight,100.0,100.0,80.0,70.0,50.0,,,"
@@ -254,14 +304,18 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     assert live[1] == "2026-10-24,2026-10-23 09:45:00,135.0,True,True,10.0,20.0,0.75,0.5,200.0,150.0,90.0"
     assert live[2] == "2026-10-25,,,False,False,,,,,,,"
     assert (folder / "ladder.csv").read_text().splitlines()[:2] == ["rung,clue,mae,kind", "1,Same as last week,40.0,baseline"]
+    plans = (folder / "plans.csv").read_text().splitlines()
+    assert plans[0] == "time,day,hour,player,player_name,price,output_mw,action,shade,cash,action_text"
+    assert plans[1] == "2025-03-01 00:00:00,2025-03-01,0,perfect,Perfect foresight,41.0,0.0,idle,idle,0.0,Idle"
+    assert plans[14] == "2025-03-01 03:00:00,2025-03-01,3,gbm,My model,44.0,-1.0,buy,gbm buy,-44.0,Buys 1.00 MW"
 
 
 def test_a_second_run_writes_the_same_files(tmp_path):
     forecasts = make_forecasts()
     profits = make_profits(forecasts)
     results = make_results(profits, forecasts)
-    tab.export(results, profits, forecasts, *make_live(), folder=tmp_path)
+    tab.export(results, profits, forecasts, make_plans(forecasts, profits), *make_live(), folder=tmp_path)
     first = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
     (tmp_path / "live.csv").write_text("something older\n")
-    tab.export(results, profits, forecasts, *make_live(), folder=tmp_path)
+    tab.export(results, profits, forecasts, make_plans(forecasts, profits), *make_live(), folder=tmp_path)
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == first

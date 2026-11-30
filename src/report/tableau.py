@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine
 
 import src.dispatch.battery as bat
+import src.dispatch.plans as pl
 import src.report.writeup as wu
 
 OUT = "tableau/data"                          # where the CSV files go: written afresh on every run, and not in git
@@ -32,6 +33,7 @@ RUNGS = {                                     # each rung of Step 6's ladder, an
     "+load": "+ load forecast",
     "+weather": "+ weather forecast",
 }
+VERBS = {pl.BUY: "Buys", pl.SELL: "Sells"}    # how the hover box starts when a battery trades. An idle hour reads Idle
 TZ = "Europe/Amsterdam"
 CLOSE_HOUR = 12                               # bidding for a delivery day ends at this hour on the day before, as in Step 9
 SCORED = ("mae_gbm", "mae_naive", "hits_gbm", "hits_naive", "profit_perfect", "profit_gbm", "profit_naive")  # a live day's marks
@@ -91,6 +93,16 @@ def ladder_table(ablation):
     return pd.DataFrame({"rung": range(1, len(RUNGS) + 1), "clue": list(RUNGS.values()),
                          "mae": ablation["mae"].to_numpy(), "kind": kinds})
 
+def plans_table(plans):
+    """One row per hour and player: the real price, what the player's battery does in that hour, the shade its cell takes on the dashboard, the euros it earns or spends, and a few words for the hover box."""
+    table = pl.hours_table(plans, players=tuple(PLAYERS))
+    action, moved = table["action"], table["output_mw"].abs().map("{:.2f} MW".format)
+    table["player_name"] = table["player"].map(PLAYERS)
+    table["shade"] = (table["player"] + " " + action).where(action != pl.IDLE, pl.IDLE)     # gbm buy, gbm sell, or idle for anyone
+    table["action_text"] = (action.map(VERBS) + " " + moved).where(action != pl.IDLE, "Idle")
+    return table[["time", "day", "hour", "player", "player_name", "price", "output_mw", "action", "shade", "cash", "action_text"]]
+
+
 def auction_close(days):
     """The moment bidding for each delivery day ends: 12:00 Amsterdam time on the day before. Step 9 marks a day by the same rule."""
     return (pd.DatetimeIndex(days) - pd.Timedelta(days=1) + pd.Timedelta(hours=CLOSE_HOUR)).tz_localize(TZ)
@@ -121,7 +133,7 @@ def live_table(made, scores):
 
 def faults(tables, results, scores):
     """The ways the tables fail to match the saved results, as a list of phrases. An empty list means none."""
-    daily, hourly, live = tables["daily.csv"], tables["hourly.csv"], tables["live.csv"]
+    daily, hourly, live, plans = tables["daily.csv"], tables["hourly.csv"], tables["live.csv"], tables["plans.csv"]
     found = []
     if daily.duplicated(["day", "player"]).any() or (daily.groupby("day")["player"].nunique() != len(PLAYERS)).any():
         found.append("daily.csv does not have each day once for each player")
@@ -141,6 +153,26 @@ def faults(tables, results, scores):
         if abs(error - saved) > CLOSE:
             found.append(f"{name} has an average error of {error:.3f} in hourly.csv and {saved:.3f} in reports/model_scores.csv. "
                          "Rerun Step 6's command, then Step 7's")
+    if plans.duplicated(["time", "player"]).any() or (plans.groupby(["day", "player"]).size() != 24).any():
+        found.append("plans.csv does not have 24 hours for each day and player")
+    if set(plans["day"]) != set(daily["day"]):
+        found.append("plans.csv and daily.csv do not cover the same days. Rerun Step 7's command")
+    earned = plans.groupby(["day", "player"])["cash"].sum()
+    saved = daily.drop_duplicates(["day", "player"]).set_index(["day", "player"])["profit"].reindex(earned.index)
+    apart = (earned - saved).abs()
+    if (apart > CLOSE).any():                                      # a day's cells must add up to that day's profit on the other tabs
+        day, name = apart.idxmax()
+        found.append(f"{name} earned EUR {earned[day, name]:,.2f} on {day.date()} in plans.csv and EUR {saved[day, name]:,.2f} "
+                     f"in daily.csv (days and players that differ: {(apart > CLOSE).sum()}). Rerun Step 7's command")
+    for name in PLAYERS:
+        total, saved_total = plans.loc[plans["player"] == name, "cash"].sum(), results["battery"].loc[name, "profit"]
+        if abs(total - saved_total) > wu.SLACK:
+            found.append(f"{name} earned EUR {total:,.2f} in plans.csv and EUR {saved_total:,.2f} in reports/battery_scores.csv. "
+                         "Rerun Step 7's command")
+    paid = plans.drop_duplicates("time").set_index("time")["price"]
+    real = hourly.drop_duplicates("time").set_index("time")["price"].reindex(paid.index)
+    if not ((paid - real).abs() <= CLOSE).all():
+        found.append("plans.csv and hourly.csv do not hold the same real price for every hour. Rerun Step 7's command")
     marked = live.set_index("delivery_date").reindex(scores.index)
     if len(scores) and not (marked["written"].eq(True) & marked["on_time"].eq(scores["on_time"])).all():
         found.append(f"{LIVE}/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time")
@@ -166,10 +198,11 @@ def save(tables, folder=OUT):
     return lines
 
 
-def export(results, profits, forecasts, made, scores, folder=OUT):
-    """Build the four tables, check them against the saved results, and only then write them. Returns one line per file."""
+def export(results, profits, forecasts, plans, made, scores, folder=OUT):
+    """Build the five tables, check them against the saved results, and only then write them. Returns one line per file."""
     tables = {"daily.csv": daily_table(profits, forecasts), "hourly.csv": hourly_table(forecasts),
-              "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores)}
+              "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores),
+              "plans.csv": plans_table(plans)}
     wrong = faults(tables, results, scores)
     assert not wrong, "the export does not match the saved results:\n  " + "\n  ".join(wrong)
     return save(tables, folder)
@@ -188,6 +221,9 @@ def main():
     assert set(needed) <= set(forecasts.columns), f"forecasts has no column called: {sorted(set(needed) - set(forecasts.columns))}"
     assert forecasts[needed].notna().all().all(), "blank values in forecasts"
     assert (forecasts.groupby(forecasts.index.normalize()).size() == 24).all(), "a day in forecasts does not have 24 rows"
+    plans = pl.read_plans(engine)
+    wrong = pl.faults(plans, profits)
+    assert not wrong, "the saved plans are not the plans that earned the saved profits:\n  " + "\n  ".join(wrong)
     made, scores = read_live()
 
     print(f"note: {len(profits)} test days, from {profits.index[0].date()} to {profits.index[-1].date()}")
@@ -196,7 +232,7 @@ def main():
               f"and {len(scores)} of them are marked")
     else:
         print(f"note: no live record in {LIVE}/ yet, so live.csv has its headings and no rows")
-    for line in export(results, profits, forecasts, made, scores):
+    for line in export(results, profits, forecasts, plans, made, scores):
         print(line)
 
 
