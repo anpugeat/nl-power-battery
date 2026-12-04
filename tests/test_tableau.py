@@ -1,6 +1,7 @@
 import pandas as pd
 import pytest
 
+import src.doe.builder as bld
 import src.report.tableau as tab
 
 SPRING, AUTUMN = "2025-03-30", "2025-10-26"      # the two days of 2025 on which the Amsterdam clock changes
@@ -207,11 +208,43 @@ def test_the_record_is_read_as_step_9_wrote_it_and_is_empty_before_the_first_day
     assert made.tolist() == wanted_made.tolist() and made.index.equals(wanted_made.index)
     assert tab.live_table(made, scores).equals(tab.live_table(wanted_made, wanted_scores))
 
+def make_built(profits=None, times=1.0):
+    """Step 15's scores as reports/builder_scores.csv holds them, in round numbers, for as many days as the profits have. With perfect foresight a battery earns 50 EUR a day for each hour of storage, less 1 EUR for each euro of wear. The other players earn the shares of that which they earn in make_profits."""
+    days = len(make_profits() if profits is None else profits)
+    table = bld.run_list()
+    share = table["player"].map({"perfect": 1.0, "gbm": 0.8, "lear": 0.7, "naive": 0.5})
+    a_day = times * (50.0 * table["duration"] - table["wear"]) * share
+    table["days"], table["profit"], table["profit_a_year"], table["share_of_perfect"] = days, a_day * days, a_day * 365, share
+    return table
+
+
+def test_the_builders_table_holds_whole_numbers_that_the_controls_can_match():
+    table = tab.builder_table(make_built())
+    assert len(table) == 160 and not table.duplicated(["storage_hours", "efficiency_percent", "fills", "wear", "player"]).any()
+    assert list(table.columns) == ["storage_hours", "efficiency_percent", "fills", "wear", "player", "player_name", "profit_a_year",
+                                   "share_of_perfect"]
+    choices = {column: sorted(table[column].unique()) for column in table.columns[:4]}
+    assert choices == {"storage_hours": [1, 4], "efficiency_percent": [80, 92], "fills": [1, 2], "wear": [0, 5, 10, 15, 20]}
+    assert all(pd.api.types.is_integer_dtype(table[column]) for column in choices)      # 80, and never 80.0 or 0.8
+    assert table["player"].tolist() == ["perfect", "gbm", "lear", "naive"] * 40
+    assert table["player_name"].head(4).tolist() == ["Perfect foresight", "My model", "Textbook method", "Same as last week"]
+    mine = table[(table["storage_hours"] == 4) & (table["efficiency_percent"] == 92) & (table["fills"] == 2) & (table["wear"] == 5)
+                 & (table["player"] == "gbm")].iloc[0]
+    assert mine["profit_a_year"] == pytest.approx(195 * 0.8 * 365) and mine["share_of_perfect"] == 0.8     # 200 less 5 EUR a day
+
+
+def test_a_setting_that_is_not_a_whole_number_is_refused():
+    odd = make_built()
+    odd.loc[odd["efficiency"] == 0.92, "efficiency"] = 0.925   # 92.5% would need a control that holds half a point
+    with pytest.raises(AssertionError, match="not a whole number"):
+        tab.builder_table(odd)
+
+
 def make_results(profits, forecasts):
     """The saved results the export reads, in agreement with the profits and the forecasts."""
     errors = forecasts[["naive", "lear", "gbm"]].sub(forecasts["price"], axis=0).abs().mean()
     return {"ablation": make_ladder(), "model": pd.DataFrame({"mae": errors}).rename_axis("forecast"),
-            "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player")}
+            "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player"), "builder": make_built(profits)}
 
 
 def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_path):
@@ -230,7 +263,8 @@ def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_pat
 def make_tables(profits, forecasts, made, scores):
     """The tables the checks look at, by file name."""
     return {"daily.csv": tab.daily_table(profits, forecasts), "hourly.csv": tab.hourly_table(forecasts),
-            "live.csv": tab.live_table(made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, profits))}
+            "live.csv": tab.live_table(made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, profits)),
+            "builder.csv": tab.builder_table(make_built(profits))}
 
 
 def test_a_table_with_a_hole_in_it_is_named():
@@ -252,6 +286,11 @@ def test_a_table_with_a_hole_in_it_is_named():
             profits, {**good, "plans.csv": tab.plans_table(make_plans(make_forecasts(days=41)))}),
         "plans.csv and hourly.csv do not hold the same real price for every hour. Rerun Step 7's command": (
             profits, {**good, "plans.csv": tab.plans_table(make_plans(forecasts + 1.0, profits))}),
+        "builder.csv does not have each battery once for each player": (profits, {**good, "builder.csv": good["builder.csv"].iloc[1:]}),
+        "builder.csv has a blank profit or a blank share": (
+            profits, {**good, "builder.csv": good["builder.csv"].assign(profit_a_year=float("nan"))}),
+        "builder.csv has a share above 100%, or perfect foresight at another share than 100%": (
+            profits, {**good, "builder.csv": good["builder.csv"].assign(share_of_perfect=1.2)}),
     }
     for phrase, (earned, tables) in broken.items():
         assert phrase in tab.faults(tables, make_results(earned, forecasts), scores)
@@ -268,6 +307,19 @@ def test_plans_that_earn_another_profit_than_the_day_shows_are_named():
         "lear earned EUR 95.00 on 2025-03-05 in plans.csv and EUR 70.00 in daily.csv (days and players that differ: 1). "
         "Rerun Step 7's command",
         "lear earned EUR 2,825.00 in plans.csv and EUR 2,800.00 in reports/battery_scores.csv. Rerun Step 7's command"]
+
+
+def test_a_builder_that_played_other_days_or_another_game_is_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    tables = make_tables(profits, forecasts, made, scores)
+    shorter = {**make_results(profits, forecasts), "builder": make_built(profits.iloc[1:])}
+    assert tab.faults(tables, shorter, scores) == ["the builder played 39 days and daily.csv has 40. Rerun python -m src.doe.builder"]
+    richer = {**make_results(profits, forecasts), "builder": make_built(profits, times=10.0)}    # every battery earns ten times as much
+    assert tab.faults(tables, richer, scores) == [
+        "perfect foresight earned EUR 4,000.00 in reports/battery_scores.csv, which is not between the EUR 20,000.00 and the "
+        "EUR 80,000.00 of the builder's smallest and largest battery. Rerun python -m src.doe.builder"]
 
 
 def test_a_live_mark_that_disagrees_with_its_file_is_named():
@@ -289,9 +341,10 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     lines = tab.export(make_results(profits, forecasts), profits, forecasts, make_plans(forecasts, profits), *make_live(),
                        folder=tmp_path / "new" / "data")
     folder = tmp_path / "new" / "data"                         # a fresh copy of the repository has no such folder
-    assert sorted(path.name for path in folder.iterdir()) == ["daily.csv", "hourly.csv", "ladder.csv", "live.csv", "plans.csv"]
+    assert sorted(path.name for path in folder.iterdir()) == ["builder.csv", "daily.csv", "hourly.csv", "ladder.csv", "live.csv",
+                                                              "plans.csv"]
     assert lines[0] == f"saved {folder / 'daily.csv'} with 160 rows" and lines[1].endswith("hourly.csv with 3,840 rows")
-    assert lines[4] == f"saved {folder / 'plans.csv'} with 3,840 rows"
+    assert lines[4] == f"saved {folder / 'plans.csv'} with 3,840 rows" and lines[5] == f"saved {folder / 'builder.csv'} with 160 rows"
     daily = (folder / "daily.csv").read_text().splitlines()
     assert daily[0].startswith("day,player,player_name,profit,profit_perfect,")
     assert daily[1] == "2025-03-01,perfect,Perfect foresight,100.0,100.0,80.0,70.0,50.0,,,"
@@ -308,6 +361,11 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     assert plans[0] == "time,day,hour,player,player_name,price,output_mw,action,shade,cash,action_text"
     assert plans[1] == "2025-03-01 00:00:00,2025-03-01,0,perfect,Perfect foresight,41.0,0.0,idle,idle,0.0,Idle"
     assert plans[14] == "2025-03-01 03:00:00,2025-03-01,3,gbm,My model,44.0,-1.0,buy,gbm buy,-44.0,Buys 1.00 MW"
+    builder = (folder / "builder.csv").read_text().splitlines()
+    assert builder[0] == "storage_hours,efficiency_percent,fills,wear,player,player_name,profit_a_year,share_of_perfect"
+    assert builder[1] == "1,80,1,0,perfect,Perfect foresight,18250.0,1.0"
+    assert builder[2] == "1,80,1,0,gbm,My model,14600.0,0.8"
+    assert builder[-1] == "4,92,2,20,naive,Same as last week,32850.0,0.5"       # 200 less 20 EUR a day, and half of it
 
 
 def test_a_second_run_writes_the_same_files(tmp_path):

@@ -11,6 +11,7 @@ from sqlalchemy import create_engine
 
 import src.dispatch.battery as bat
 import src.dispatch.plans as pl
+import src.doe.builder as bld
 import src.report.writeup as wu
 
 OUT = "tableau/data"                          # where the CSV files go: written afresh on every run, and not in git
@@ -34,6 +35,12 @@ RUNGS = {                                     # each rung of Step 6's ladder, an
     "+weather": "+ weather forecast",
 }
 VERBS = {pl.BUY: "Buys", pl.SELL: "Sells"}    # how the hover box starts when a battery trades. An idle hour reads Idle
+SETTINGS = {                                  # each setting of Step 15's builder, the column it gets, and what turns it into a whole number
+    "duration": ("storage_hours", 1),
+    "efficiency": ("efficiency_percent", 100),
+    "cycles": ("fills", 1),
+    "wear": ("wear", 1),
+}
 TZ = "Europe/Amsterdam"
 CLOSE_HOUR = 12                               # bidding for a delivery day ends at this hour on the day before, as in Step 9
 SCORED = ("mae_gbm", "mae_naive", "hits_gbm", "hits_naive", "profit_perfect", "profit_gbm", "profit_naive")  # a live day's marks
@@ -103,6 +110,16 @@ def plans_table(plans):
     return table[["time", "day", "hour", "player", "player_name", "price", "output_mw", "action", "shade", "cash", "action_text"]]
 
 
+def builder_table(built):
+    """One row per battery of Step 15's builder and player: the four settings as the whole numbers the dashboard's controls hold, the profit a year, and the share of the perfect profit."""
+    exact = pd.DataFrame({column: built[name] * times for name, (column, times) in SETTINGS.items()})
+    assert ((exact - exact.round()).abs() <= CLOSE).all().all(), "a setting of the builder is not a whole number, so no control could match it"
+    table = exact.round().astype(int)
+    table["player"], table["player_name"] = built["player"], built["player"].map(PLAYERS)
+    table["profit_a_year"], table["share_of_perfect"] = built["profit_a_year"], built["share_of_perfect"]
+    return table.reset_index(drop=True)
+
+
 def auction_close(days):
     """The moment bidding for each delivery day ends: 12:00 Amsterdam time on the day before. Step 9 marks a day by the same rule."""
     return (pd.DatetimeIndex(days) - pd.Timedelta(days=1) + pd.Timedelta(hours=CLOSE_HOUR)).tz_localize(TZ)
@@ -134,6 +151,7 @@ def live_table(made, scores):
 def faults(tables, results, scores):
     """The ways the tables fail to match the saved results, as a list of phrases. An empty list means none."""
     daily, hourly, live, plans = tables["daily.csv"], tables["hourly.csv"], tables["live.csv"], tables["plans.csv"]
+    builder, built = tables["builder.csv"], results["builder"]
     found = []
     if daily.duplicated(["day", "player"]).any() or (daily.groupby("day")["player"].nunique() != len(PLAYERS)).any():
         found.append("daily.csv does not have each day once for each player")
@@ -173,6 +191,24 @@ def faults(tables, results, scores):
     real = hourly.drop_duplicates("time").set_index("time")["price"].reindex(paid.index)
     if not ((paid - real).abs() <= CLOSE).all():
         found.append("plans.csv and hourly.csv do not hold the same real price for every hour. Rerun Step 7's command")
+    settings = [column for column, _ in SETTINGS.values()]
+    if builder.duplicated([*settings, "player"]).any() or (builder.groupby(settings)["player"].nunique() != len(PLAYERS)).any():
+        found.append("builder.csv does not have each battery once for each player")
+    if builder[["profit_a_year", "share_of_perfect"]].isna().any().any():
+        found.append("builder.csv has a blank profit or a blank share")
+    top = builder.loc[builder["player"] == "perfect", "share_of_perfect"]
+    if ((top - 1).abs() > CLOSE).any() or (builder["share_of_perfect"] > 1 + CLOSE).any():
+        found.append("builder.csv has a share above 100%, or perfect foresight at another share than 100%")
+    if (built["days"] != daily["day"].nunique()).any():
+        found.append(f"the builder played {built['days'].iloc[0]} days and daily.csv has {daily['day'].nunique()}. "
+                     "Rerun python -m src.doe.builder")
+    alike = built[(built["player"] == "perfect") & (built["wear"] == bat.BATTERY["wear"])
+                  & (built["cycles"] == bat.BATTERY["max_cycles"])]["profit"]      # the README's battery, but for storage and efficiency
+    saved = results["battery"].loc["perfect", "profit"]
+    if not alike.min() - wu.SLACK <= saved <= alike.max() + wu.SLACK:  # those two lie between the builder's choices, so its profit must too
+        found.append(f"perfect foresight earned EUR {saved:,.2f} in reports/battery_scores.csv, which is not between the "
+                     f"EUR {alike.min():,.2f} and the EUR {alike.max():,.2f} of the builder's smallest and largest battery. "
+                     "Rerun python -m src.doe.builder")
     marked = live.set_index("delivery_date").reindex(scores.index)
     if len(scores) and not (marked["written"].eq(True) & marked["on_time"].eq(scores["on_time"])).all():
         found.append(f"{LIVE}/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time")
@@ -199,10 +235,10 @@ def save(tables, folder=OUT):
 
 
 def export(results, profits, forecasts, plans, made, scores, folder=OUT):
-    """Build the five tables, check them against the saved results, and only then write them. Returns one line per file."""
+    """Build the six tables, check them against the saved results, and only then write them. Returns one line per file."""
     tables = {"daily.csv": daily_table(profits, forecasts), "hourly.csv": hourly_table(forecasts),
               "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores),
-              "plans.csv": plans_table(plans)}
+              "plans.csv": plans_table(plans), "builder.csv": builder_table(results["builder"])}
     wrong = faults(tables, results, scores)
     assert not wrong, "the export does not match the saved results:\n  " + "\n  ".join(wrong)
     return save(tables, folder)
@@ -216,6 +252,7 @@ def main():
     profits = wu.read_profits(engine)
     wrong = wu.disagreements(results, profits)
     assert not wrong, "the saved results do not belong together:\n  " + "\n  ".join(wrong)
+    results["builder"] = bld.read_scores()                         # Step 15's results join the others here, for the export alone
     forecasts = bat.read_forecasts(engine)
     needed = [TARGET, *FORECASTS]
     assert set(needed) <= set(forecasts.columns), f"forecasts has no column called: {sorted(set(needed) - set(forecasts.columns))}"
@@ -227,6 +264,7 @@ def main():
     made, scores = read_live()
 
     print(f"note: {len(profits)} test days, from {profits.index[0].date()} to {profits.index[-1].date()}")
+    print(f"note: the builder has {len(results['builder']) // len(PLAYERS)} batteries, each under {len(PLAYERS)} players")
     if len(made):
         print(f"note: the live record in {LIVE}/ has {len(made)} days, from {made.index[0].date()} to {made.index[-1].date()}, "
               f"and {len(scores)} of them are marked")
