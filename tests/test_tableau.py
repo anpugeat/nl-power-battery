@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 import src.doe.builder as bld
+import src.ingest.market as mk
 import src.report.tableau as tab
 
 SPRING, AUTUMN = "2025-03-30", "2025-10-26"      # the two days of 2025 on which the Amsterdam clock changes
@@ -240,11 +241,26 @@ def test_a_setting_that_is_not_a_whole_number_is_refused():
         tab.builder_table(odd)
 
 
+def make_market(forecasts):
+    """The market's three tables as Step 16 saves them, in agreement with the forecasts. Prices by day from 1 January 2024 to the last day of the forecasts: the forecasts' real price on their days and 30 EUR in every other hour. Older prices of 20 EUR for every hour of 2015. And a mix in round numbers to February 2025: 2,000 million kWh of gas a month and 500 of each other source."""
+    price, columns = forecasts["price"], [f"h{hour:02d}" for hour in range(24)]
+    days = pd.date_range("2024-01-01", price.index.max().normalize(), freq="D", name="delivery_date")
+    daily = pd.DataFrame(30.0, index=days, columns=columns)
+    known = price.groupby([price.index.normalize(), price.index.hour]).first().unstack().set_axis(columns, axis=1)
+    daily.loc[known.index] = known
+    old = pd.DataFrame(20.0, index=pd.date_range("2015-01-05", "2015-12-31", freq="D", name="delivery_date"), columns=columns)
+    mix = pd.DataFrame(500.0, index=pd.date_range("2015-01-01", "2025-02-01", freq="MS", name="month"), columns=list(mk.ORDER))
+    mix["Gas"] = 2000.0
+    mix["total"] = mix.sum(axis=1)
+    return daily, old, mix
+
+
 def make_results(profits, forecasts):
     """The saved results the export reads, in agreement with the profits and the forecasts."""
     errors = forecasts[["naive", "lear", "gbm"]].sub(forecasts["price"], axis=0).abs().mean()
     return {"ablation": make_ladder(), "model": pd.DataFrame({"mae": errors}).rename_axis("forecast"),
-            "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player"), "builder": make_built(profits)}
+            "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player"), "builder": make_built(profits),
+            "market": make_market(forecasts)}
 
 
 def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_path):
@@ -262,9 +278,11 @@ def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_pat
 
 def make_tables(profits, forecasts, made, scores):
     """The tables the checks look at, by file name."""
+    daily, old, mix = make_market(forecasts)
     return {"daily.csv": tab.daily_table(profits, forecasts), "hourly.csv": tab.hourly_table(forecasts),
             "live.csv": tab.live_table(made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, profits)),
-            "builder.csv": tab.builder_table(make_built(profits))}
+            "builder.csv": tab.builder_table(make_built(profits)), "price_days.csv": mk.price_days(daily, old),
+            "price_months.csv": mk.price_months(daily), "generation.csv": mk.generation_table(mix)}
 
 
 def test_a_table_with_a_hole_in_it_is_named():
@@ -341,8 +359,8 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     lines = tab.export(make_results(profits, forecasts), profits, forecasts, make_plans(forecasts, profits), *make_live(),
                        folder=tmp_path / "new" / "data")
     folder = tmp_path / "new" / "data"                         # a fresh copy of the repository has no such folder
-    assert sorted(path.name for path in folder.iterdir()) == ["builder.csv", "daily.csv", "hourly.csv", "ladder.csv", "live.csv",
-                                                              "plans.csv"]
+    assert sorted(path.name for path in folder.iterdir()) == ["builder.csv", "daily.csv", "generation.csv", "hourly.csv", "ladder.csv",
+                                                              "live.csv", "plans.csv", "price_days.csv", "price_months.csv"]
     assert lines[0] == f"saved {folder / 'daily.csv'} with 160 rows" and lines[1].endswith("hourly.csv with 3,840 rows")
     assert lines[4] == f"saved {folder / 'plans.csv'} with 3,840 rows" and lines[5] == f"saved {folder / 'builder.csv'} with 160 rows"
     daily = (folder / "daily.csv").read_text().splitlines()
@@ -366,6 +384,21 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     assert builder[1] == "1,80,1,0,perfect,Perfect foresight,18250.0,1.0"
     assert builder[2] == "1,80,1,0,gbm,My model,14600.0,0.8"
     assert builder[-1] == "4,92,2,20,naive,Same as last week,32850.0,0.5"       # 200 less 20 EUR a day, and half of it
+    assert lines[6] == f"saved {folder / 'price_days.csv'} with 2,376 rows" and lines[7].endswith("price_months.csv with 4 rows")
+    assert lines[8] == f"saved {folder / 'generation.csv'} with 1,098 rows" and len(lines) == 9
+    shown = (folder / "price_days.csv").read_text().splitlines()
+    assert shown[0] == ("day,hour,price,price_year_before,price_ten_years_before,day_year_before,day_ten_years_before,day_text,"
+                        "year_before_text,ten_years_before_text")
+    assert shown[1] == "2025-01-01,0,30.0,30.0,,2024-01-03,,Wed 1 Jan 2025,Wed 3 Jan 2024,"       # ten years earlier is before ENTSO-E's first day
+    assert shown[1 + 59 * 24] == "2025-03-01,0,41.0,30.0,20.0,2024-03-02,2015-02-28,Sat 1 Mar 2025,Sat 2 Mar 2024,Sat 28 Feb 2015"
+    months = (folder / "price_months.csv").read_text().splitlines()
+    assert months == ["month,price_mean,full_month", "2025-01-01,30.0,True", "2025-02-01,30.0,True", "2025-03-01,67.5,True",
+                      "2025-04-01,56.5,False"]                                  # 40 plus the hour plus the day, on average
+    made = (folder / "generation.csv").read_text().splitlines()
+    assert made[0] == "month,year,source,source_order,twh,twh_full_year,twh_part_year,this_year_so_far,percent_so_far,covered"
+    assert made[1] == "2015-01-01,2015,Coal,1,0.5,0.5,,False,,January to February 2025"
+    assert made[2] == "2015-01-01,2015,Gas,2,2.0,2.0,,False,,January to February 2025"
+    assert made[-8].startswith("2025-02-01,2025,Gas,2,2.0,,2.0,True,33.33333333") and made[-1].startswith("2025-02-01,2025,Other,9,0.5,,0.5,True,8.33333333")
 
 
 def test_a_second_run_writes_the_same_files(tmp_path):
@@ -377,3 +410,52 @@ def test_a_second_run_writes_the_same_files(tmp_path):
     (tmp_path / "live.csv").write_text("something older\n")
     tab.export(results, profits, forecasts, make_plans(forecasts, profits), *make_live(), folder=tmp_path)
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == first
+
+
+def test_a_market_table_with_a_hole_in_it_is_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    results = make_results(profits, forecasts)
+    good = make_tables(profits, forecasts, made, scores)
+    daily, old, mix = results["market"]
+    shown, months, sources = good["price_days.csv"], good["price_months.csv"], good["generation.csv"]
+    assert tab.market_faults(good, results) == []
+    broken = {
+        "price_days.csv does not have 24 prices for each day": {"price_days.csv": shown.iloc[1:]},
+        "price_days.csv skips a day, or does not end on the last day of prices_daily": {
+            "price_days.csv": shown[shown["day"] != "2025-02-10"]},
+        "price_days.csv has a day year before that is not 364 days back, or a price without its day": {
+            "price_days.csv": shown.assign(day_year_before=shown["day"] - pd.Timedelta(days=365))},
+        "price_days.csv has a day ten years before that is not 3654 days back, or a price without its day": {
+            "price_days.csv": shown.assign(price_ten_years_before=20.0)},              # the first five days have no such day
+        "price_months.csv has a month twice, a month that is not complete before its last month, or a month whose first day is not "
+        "in price_days.csv": {"price_months.csv": months.assign(full_month=False)},
+        "price_months.csv has an average that is not the average of that month's prices in price_days.csv": {
+            "price_months.csv": months.assign(price_mean=months["price_mean"] + 1)},
+        "generation.csv does not have each month once for each of the nine sources": {"generation.csv": sources.iloc[1:]},
+        "generation.csv has a month that counts in a full year and in a part year, or in neither": {
+            "generation.csv": sources.assign(twh_part_year=sources["twh"])},
+        "generation.csv does not add up to CBS's own total in every month. Rerun python -m src.ingest.market": {
+            "generation.csv": sources.assign(twh=sources["twh"] * 2)},
+        "the percentages of the latest year in generation.csv do not add up to 100": {
+            "generation.csv": sources.assign(percent_so_far=sources["percent_so_far"] / 2)},
+    }
+    for phrase, changed in broken.items():
+        assert phrase in tab.market_faults({**good, **changed}, results)
+    early = {**results, "market": (daily, old.loc[:"2015-03-31"], mix)}                # the older prices end before 8 April 2015
+    assert tab.market_faults(good, early) == ["the older prices stop on 2015-03-31, before the day ten years before the last stored "
+                                              "day. Rerun python -m src.ingest.market"]
+
+
+def test_the_market_tab_and_the_forecast_tab_must_show_one_price_for_one_hour():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    results = make_results(profits, forecasts)
+    dearer = forecasts.copy()
+    dearer.loc["2025-03-05 07:00", "price"] += 1.0                                      # as if the forecasts were made from other prices
+    tables = {**make_tables(profits, forecasts, made, scores), "hourly.csv": tab.hourly_table(dearer)}
+    assert tab.market_faults(tables, results) == [
+        "price_days.csv and hourly.csv do not hold the same real price for every hour of the test days (hours that differ or are "
+        "missing: 1). prices_daily is not the table the forecasts were made from"]

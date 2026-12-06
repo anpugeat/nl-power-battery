@@ -12,6 +12,7 @@ from sqlalchemy import create_engine
 import src.dispatch.battery as bat
 import src.dispatch.plans as pl
 import src.doe.builder as bld
+import src.ingest.market as mk
 import src.report.writeup as wu
 
 OUT = "tableau/data"                          # where the CSV files go: written afresh on every run, and not in git
@@ -44,7 +45,7 @@ SETTINGS = {                                  # each setting of Step 15's builde
 TZ = "Europe/Amsterdam"
 CLOSE_HOUR = 12                               # bidding for a delivery day ends at this hour on the day before, as in Step 9
 SCORED = ("mae_gbm", "mae_naive", "hits_gbm", "hits_naive", "profit_perfect", "profit_gbm", "profit_naive")  # a live day's marks
-DATES = ("day", "month", "delivery_date")     # columns written as a date. Every other moment is written with its time
+DATES = ("day", "month", "delivery_date", "day_year_before", "day_ten_years_before")   # columns written as a date. Every other moment is written with its time
 CLOSE = 1e-6                                  # two averages closer than this are the same average
 
 
@@ -212,6 +213,46 @@ def faults(tables, results, scores):
     marked = live.set_index("delivery_date").reindex(scores.index)
     if len(scores) and not (marked["written"].eq(True) & marked["on_time"].eq(scores["on_time"])).all():
         found.append(f"{LIVE}/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time")
+    return found + market_faults(tables, results)
+
+
+def market_faults(tables, results):
+    """The ways the Market tab's three tables fail to match the stored prices and CBS's figures, as a list of phrases. An empty list means none."""
+    shown, months, made = tables["price_days.csv"], tables["price_months.csv"], tables["generation.csv"]
+    hourly, (daily, old, mix) = tables["hourly.csv"], results["market"]
+    found = []
+    days = shown["day"].drop_duplicates()
+    if (shown.groupby("day")["hour"].nunique() != 24).any() or len(shown) != 24 * len(days) or shown["price"].isna().any():
+        found.append("price_days.csv does not have 24 prices for each day")
+    if len(days) != (days.max() - days.min()).days + 1 or days.max() != daily.index[-1]:
+        found.append("price_days.csv skips a day, or does not end on the last day of prices_daily")
+    for name, back in (("year_before", mk.YEAR_BACK), ("ten_years_before", mk.TEN_YEARS_BACK)):
+        then, price = shown[f"day_{name}"], shown[f"price_{name}"]
+        if not ((shown["day"] - then).dropna().dt.days == back).all() or (then.isna() != price.isna()).any():
+            found.append(f"price_days.csv has a day {name.replace('_', ' ')} that is not {back} days back, or a price without its day")
+    if old.index[-1] < daily.index[-1] - pd.Timedelta(days=mk.TEN_YEARS_BACK):
+        found.append(f"the older prices stop on {old.index[-1].date()}, before the day ten years before the last stored day. "
+                     "Rerun python -m src.ingest.market")
+    real = hourly.drop_duplicates("time").set_index(["day", "hour"])["price"]
+    alike = (shown.set_index(["day", "hour"])["price"].reindex(real.index) - real).abs() <= CLOSE
+    if not alike.all():                                            # the Market tab and the Forecast tab must show one price for one hour
+        found.append(f"price_days.csv and hourly.csv do not hold the same real price for every hour of the test days "
+                     f"(hours that differ or are missing: {(~alike).sum()}). prices_daily is not the table the forecasts were made from")
+    if months["month"].duplicated().any() or not months["full_month"].iloc[:-1].all() or not months["month"].isin(days).all():
+        found.append("price_months.csv has a month twice, a month that is not complete before its last month, or a month whose "
+                     "first day is not in price_days.csv")
+    mean = shown.groupby(shown["day"].dt.to_period("M").dt.to_timestamp())["price"].mean().reindex(months["month"])
+    if not (abs(mean.to_numpy() - months["price_mean"].to_numpy()) <= CLOSE).all():
+        found.append("price_months.csv has an average that is not the average of that month's prices in price_days.csv")
+    if made.duplicated(["month", "source"]).any() or (made.groupby("month")["source"].nunique() != len(mk.ORDER)).any():
+        found.append("generation.csv does not have each month once for each of the nine sources")
+    if (made["twh_full_year"].notna() == made["twh_part_year"].notna()).any():
+        found.append("generation.csv has a month that counts in a full year and in a part year, or in neither")
+    total = made.groupby("month")["twh"].sum() * 1000
+    if not ((total - mix["total"].reindex(total.index)).abs() <= mk.ROUNDING).all():
+        found.append("generation.csv does not add up to CBS's own total in every month. Rerun python -m src.ingest.market")
+    if abs(made[made["this_year_so_far"]].drop_duplicates("source")["percent_so_far"].sum() - 100) > CLOSE:
+        found.append("the percentages of the latest year in generation.csv do not add up to 100")
     return found
 
 
@@ -235,10 +276,13 @@ def save(tables, folder=OUT):
 
 
 def export(results, profits, forecasts, plans, made, scores, folder=OUT):
-    """Build the six tables, check them against the saved results, and only then write them. Returns one line per file."""
+    """Build the nine tables, check them against the saved results, and only then write them. Returns one line per file."""
+    daily, old, mix = results["market"]
     tables = {"daily.csv": daily_table(profits, forecasts), "hourly.csv": hourly_table(forecasts),
               "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores),
-              "plans.csv": plans_table(plans), "builder.csv": builder_table(results["builder"])}
+              "plans.csv": plans_table(plans), "builder.csv": builder_table(results["builder"]),
+              "price_days.csv": mk.price_days(daily, old), "price_months.csv": mk.price_months(daily),
+              "generation.csv": mk.generation_table(mix)}
     wrong = faults(tables, results, scores)
     assert not wrong, "the export does not match the saved results:\n  " + "\n  ".join(wrong)
     return save(tables, folder)
@@ -253,6 +297,7 @@ def main():
     wrong = wu.disagreements(results, profits)
     assert not wrong, "the saved results do not belong together:\n  " + "\n  ".join(wrong)
     results["builder"] = bld.read_scores()                         # Step 15's results join the others here, for the export alone
+    results["market"] = mk.read_tables(engine)                     # and so do Step 16's prices and mix
     forecasts = bat.read_forecasts(engine)
     needed = [TARGET, *FORECASTS]
     assert set(needed) <= set(forecasts.columns), f"forecasts has no column called: {sorted(set(needed) - set(forecasts.columns))}"
@@ -265,6 +310,9 @@ def main():
 
     print(f"note: {len(profits)} test days, from {profits.index[0].date()} to {profits.index[-1].date()}")
     print(f"note: the builder has {len(results['builder']) // len(PLAYERS)} batteries, each under {len(PLAYERS)} players")
+    daily, old, mix = results["market"]
+    print(f"note: the Market tab has prices to {daily.index[-1].date()}, older prices from {old.index[0].date()} to {old.index[-1].date()}, "
+          f"and CBS's mix to {mix.index[-1]:%B %Y}")
     if len(made):
         print(f"note: the live record in {LIVE}/ has {len(made)} days, from {made.index[0].date()} to {made.index[-1].date()}, "
               f"and {len(scores)} of them are marked")
