@@ -255,12 +255,30 @@ def make_market(forecasts):
     return daily, old, mix
 
 
+def make_weather(forecasts):
+    """The knock-out's scores, the six places and the clues, in agreement with the forecasts. My model's error is 2 EUR, so a place with a rise of 4% leaves an error of 2.08. Every forecast for a place is a round number: a wind speed of 5 plus its number in the list, radiation of 100 times the hour, and 10 degrees."""
+    names = list(tab.PLACES)
+    rises = [4.0, 3.0, 2.0, 1.0, 0.5, -0.25]
+    scores = pd.DataFrame({"mae_without": [2 * (1 + rise / 100) for rise in rises], "rise_percent": rises,
+                           "p_value": [0.0004, 0.01, 0.02, 0.04, 0.3, 0.9], "more_than_chance": [True, True, True, True, False, False],
+                           "rank": range(1, 7)}, index=pd.Index(names, name="place"))
+    points = pd.DataFrame({"name": names, "role": ["wind", "wind", "sun", "wind", "wind", "sun"],
+                           "lat": [52.6, 51.7, 52.1, 53.2, 54.5, 48.1], "lon": [4.0, 3.0, 5.2, 6.6, 9.0, 11.6]})
+    hours = pd.date_range(forecasts.index.min() - pd.Timedelta(days=7), forecasts.index.max(), freq="h", name="delivery_time")
+    features = pd.DataFrame({"price": 50.0}, index=hours)
+    for number, name in enumerate(names):
+        features[f"{name}_wind_speed_100m"] = 5.0 + number
+        features[f"{name}_shortwave_radiation"] = 100.0 * hours.hour
+        features[f"{name}_temperature_2m"] = 10.0
+    return scores, points, features
+
+
 def make_results(profits, forecasts):
     """The saved results the export reads, in agreement with the profits and the forecasts."""
     errors = forecasts[["naive", "lear", "gbm"]].sub(forecasts["price"], axis=0).abs().mean()
     return {"ablation": make_ladder(), "model": pd.DataFrame({"mae": errors}).rename_axis("forecast"),
             "battery": pd.DataFrame({"profit": profits.sum()}).rename_axis("player"), "builder": make_built(profits),
-            "market": make_market(forecasts)}
+            "market": make_market(forecasts), "weather": make_weather(forecasts)}
 
 
 def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_path):
@@ -279,10 +297,12 @@ def test_totals_that_disagree_stop_the_export_before_any_file_is_written(tmp_pat
 def make_tables(profits, forecasts, made, scores):
     """The tables the checks look at, by file name."""
     daily, old, mix = make_market(forecasts)
+    knocked, points, features = make_weather(forecasts)
     return {"daily.csv": tab.daily_table(profits, forecasts), "hourly.csv": tab.hourly_table(forecasts),
             "live.csv": tab.live_table(made, scores), "plans.csv": tab.plans_table(make_plans(forecasts, profits)),
             "builder.csv": tab.builder_table(make_built(profits)), "price_days.csv": mk.price_days(daily, old),
-            "price_months.csv": mk.price_months(daily), "generation.csv": mk.generation_table(mix)}
+            "price_months.csv": mk.price_months(daily), "generation.csv": mk.generation_table(mix),
+            "places.csv": tab.places_table(knocked, points, 2.0), "weather.csv": tab.weather_table(features.reindex(forecasts.index), points)}
 
 
 def test_a_table_with_a_hole_in_it_is_named():
@@ -360,7 +380,8 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
                        folder=tmp_path / "new" / "data")
     folder = tmp_path / "new" / "data"                         # a fresh copy of the repository has no such folder
     assert sorted(path.name for path in folder.iterdir()) == ["builder.csv", "daily.csv", "generation.csv", "hourly.csv", "ladder.csv",
-                                                              "live.csv", "plans.csv", "price_days.csv", "price_months.csv"]
+                                                              "live.csv", "places.csv", "plans.csv", "price_days.csv", "price_months.csv",
+                                                              "weather.csv"]
     assert lines[0] == f"saved {folder / 'daily.csv'} with 160 rows" and lines[1].endswith("hourly.csv with 3,840 rows")
     assert lines[4] == f"saved {folder / 'plans.csv'} with 3,840 rows" and lines[5] == f"saved {folder / 'builder.csv'} with 160 rows"
     daily = (folder / "daily.csv").read_text().splitlines()
@@ -385,7 +406,7 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     assert builder[2] == "1,80,1,0,gbm,My model,14600.0,0.8"
     assert builder[-1] == "4,92,2,20,naive,Same as last week,32850.0,0.5"       # 200 less 20 EUR a day, and half of it
     assert lines[6] == f"saved {folder / 'price_days.csv'} with 2,376 rows" and lines[7].endswith("price_months.csv with 4 rows")
-    assert lines[8] == f"saved {folder / 'generation.csv'} with 1,098 rows" and len(lines) == 9
+    assert lines[8] == f"saved {folder / 'generation.csv'} with 1,098 rows" and len(lines) == 11
     shown = (folder / "price_days.csv").read_text().splitlines()
     assert shown[0] == ("day,hour,price,price_year_before,price_ten_years_before,day_year_before,day_ten_years_before,day_text,"
                         "year_before_text,ten_years_before_text")
@@ -399,6 +420,18 @@ def test_the_files_are_written_the_way_tableau_reads_them(tmp_path):
     assert made[1] == "2015-01-01,2015,Coal,1,0.5,0.5,,False,,January to February 2025"
     assert made[2] == "2015-01-01,2015,Gas,2,2.0,2.0,,False,,January to February 2025"
     assert made[-8].startswith("2025-02-01,2025,Gas,2,2.0,,2.0,True,33.33333333") and made[-1].startswith("2025-02-01,2025,Other,9,0.5,,0.5,True,8.33333333")
+    assert lines[9] == f"saved {folder / 'places.csv'} with 6 rows" and lines[10] == f"saved {folder / 'weather.csv'} with 5,760 rows"
+    places = (folder / "places.csv").read_text().splitlines()
+    assert places[0] == "place,latitude,longitude,mae_full,mae_without,rise_percent,rank,dot_size,p_value,chance"
+    assert places[1] == "North Sea off IJmuiden,52.6,4.0,2.0,2.08,4.0,1,4.0,0.0004,The rise is more than chance would explain (p below 0.001)"
+    assert places[5] == "Husum (German coast),54.5,9.0,2.0,2.01,0.5,5,0.5,0.3,A rise this small could be chance (p = 0.300)"
+    assert places[6] == ("Munich (Bavaria),48.1,11.6,2.0,1.995,-0.25,6,0.0,0.9,"       # below zero: the smallest dot, and plain words
+                         "The error did not rise without this place. Nothing here shows that the model needs it (p = 0.900)")
+    weather = (folder / "weather.csv").read_text().splitlines()
+    assert weather[0] == "time,day,place,wind_speed_100m,shortwave_radiation,temperature_2m"
+    assert weather[1] == "2025-03-01 00:00:00,2025-03-01,North Sea off IJmuiden,5.0,0.0,10.0"
+    assert weather[2] == "2025-03-01 00:00:00,2025-03-01,North Sea off Zeeland,6.0,0.0,10.0"       # six rows for every hour, one for each place
+    assert weather[-1] == "2025-04-09 23:00:00,2025-04-09,Munich (Bavaria),10.0,2300.0,10.0"
 
 
 def test_a_second_run_writes_the_same_files(tmp_path):
@@ -459,3 +492,38 @@ def test_the_market_tab_and_the_forecast_tab_must_show_one_price_for_one_hour():
     assert tab.market_faults(tables, results) == [
         "price_days.csv and hourly.csv do not hold the same real price for every hour of the test days (hours that differ or are "
         "missing: 1). prices_daily is not the table the forecasts were made from"]
+
+
+def test_a_weather_table_with_a_hole_in_it_is_named():
+    forecasts = make_forecasts()
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    results = make_results(profits, forecasts)
+    good = make_tables(profits, forecasts, made, scores)
+    places, weather = good["places.csv"], good["weather.csv"]
+    assert tab.weather_faults(good, results) == []
+    broken = {
+        "places.csv does not hold the six places once each, ranked 1 to 6": {"places.csv": places.iloc[1:]},
+        "places.csv has a rise that is not measured against the model's saved error. Rerun python -m src.models.knockout": {
+            "places.csv": places.assign(mae_without=places["mae_without"] + 0.1)},
+        "places.csv is not in order of rise, or has a dot smaller than nothing": {"places.csv": places.assign(dot_size=-1.0)},
+        "weather.csv does not hold every hour of the test days once for each of the six places, with no blanks. features is not the "
+        "table the forecasts were made from": {"weather.csv": weather.iloc[1:]},
+        "weather.csv does not hold the forecasts that features holds for each place": {
+            "weather.csv": weather.assign(temperature_2m=11.0)},
+    }
+    for phrase, changed in broken.items():
+        assert phrase in tab.weather_faults({**good, **changed}, results)
+    blank = weather.copy()
+    blank.loc[5, "wind_speed_100m"] = float("nan")                                      # as if features had lost an hour of the test days
+    assert "with no blanks" in tab.weather_faults({**good, "weather.csv": blank}, results)[0]
+
+
+def test_the_weather_table_holds_what_the_model_was_given_for_the_test_hours_only():
+    forecasts = make_forecasts()
+    knocked, points, features = make_weather(forecasts)
+    table = tab.weather_table(features.reindex(forecasts.index), points)
+    assert len(table) == 40 * 24 * 6 and table["time"].min() == forecasts.index.min()   # the week before the test days is left out
+    assert (table.groupby(["place", "day"]).size() == 24).all() and list(table["place"].unique()) == list(tab.PLACES.values())
+    zeeland = table[table["place"] == "North Sea off Zeeland"]
+    assert (zeeland["wind_speed_100m"] == 6.0).all() and (zeeland["shortwave_radiation"] == 100.0 * zeeland["time"].dt.hour).all()

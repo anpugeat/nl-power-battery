@@ -9,10 +9,13 @@ import pandas as pd
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 
+import src.backtest.replay as rp
 import src.dispatch.battery as bat
 import src.dispatch.plans as pl
 import src.doe.builder as bld
 import src.ingest.market as mk
+import src.ingest.openmeteo as om
+import src.models.knockout as ko
 import src.report.writeup as wu
 
 OUT = "tableau/data"                          # where the CSV files go: written afresh on every run, and not in git
@@ -42,11 +45,20 @@ SETTINGS = {                                  # each setting of Step 15's builde
     "cycles": ("fills", 1),
     "wear": ("wear", 1),
 }
+PLACES = {                                    # each weather place of Step 3, and the name the dashboard shows
+    "sea_ijmuiden": "North Sea off IJmuiden",
+    "sea_zeeland": "North Sea off Zeeland",
+    "de_bilt": "De Bilt (Utrecht)",
+    "groningen": "Groningen",
+    "de_coast": "Husum (German coast)",
+    "bavaria": "Munich (Bavaria)",
+}
 TZ = "Europe/Amsterdam"
 CLOSE_HOUR = 12                               # bidding for a delivery day ends at this hour on the day before, as in Step 9
 SCORED = ("mae_gbm", "mae_naive", "hits_gbm", "hits_naive", "profit_perfect", "profit_gbm", "profit_naive")  # a live day's marks
 DATES = ("day", "month", "delivery_date", "day_year_before", "day_ten_years_before")   # columns written as a date. Every other moment is written with its time
 CLOSE = 1e-6                                  # two averages closer than this are the same average
+NEAR = 1e-3                                   # two rises closer than this, in percent, are the same rise
 
 
 def hourly_table(forecasts):
@@ -119,6 +131,35 @@ def builder_table(built):
     table["player"], table["player_name"] = built["player"], built["player"].map(PLAYERS)
     table["profit_a_year"], table["share_of_perfect"] = built["profit_a_year"], built["share_of_perfect"]
     return table.reset_index(drop=True)
+
+
+def chance_words(rise, p_value, sure):
+    """One sentence for the hover box: whether chance could explain a place's rise."""
+    odds = "p below 0.001" if p_value < 0.001 else f"p = {p_value:.3f}"
+    if rise <= 0:
+        return f"The error did not rise without this place. Nothing here shows that the model needs it ({odds})"
+    if sure:
+        return f"The rise is more than chance would explain ({odds})"
+    return f"A rise this small could be chance ({odds})"
+
+
+def places_table(scores, points, full):
+    """One row per weather place, the largest rise first: where it is, the model's error with all six places and without this one, the rise in percent, its rank, the size of its dot, and what the hover box says about chance."""
+    where = points.set_index("name").loc[scores.index]
+    return pd.DataFrame({"place": [PLACES[name] for name in scores.index], "latitude": where["lat"].to_numpy(),
+                         "longitude": where["lon"].to_numpy(), "mae_full": full, "mae_without": scores["mae_without"].to_numpy(),
+                         "rise_percent": scores["rise_percent"].to_numpy(), "rank": scores["rank"].to_numpy(),
+                         "dot_size": scores["rise_percent"].clip(lower=0).to_numpy(),      # a dot cannot be smaller than nothing
+                         "p_value": scores["p_value"].to_numpy(),
+                         "chance": [chance_words(row.rise_percent, row.p_value, row.more_than_chance) for row in scores.itertuples()]})
+
+
+def weather_table(seen, points):
+    """One row per hour and place: the three forecasts the model was given for that hour, which were issued two days ahead. It is not the weather measured afterwards."""
+    parts = [pd.DataFrame({"time": seen.index, "day": seen.index.normalize(), "place": PLACES[name],
+                           **{variable: seen[f"{name}_{variable}"].to_numpy() for variable in om.VARIABLES}})
+             for name in points["name"]]
+    return pd.concat(parts).sort_values("time", kind="stable").reset_index(drop=True)
 
 
 def auction_close(days):
@@ -213,7 +254,7 @@ def faults(tables, results, scores):
     marked = live.set_index("delivery_date").reindex(scores.index)
     if len(scores) and not (marked["written"].eq(True) & marked["on_time"].eq(scores["on_time"])).all():
         found.append(f"{LIVE}/scores.csv marks a day that has no file, or disagrees with a file about whether it was on time")
-    return found + market_faults(tables, results)
+    return found + market_faults(tables, results) + weather_faults(tables, results)
 
 
 def market_faults(tables, results):
@@ -256,6 +297,32 @@ def market_faults(tables, results):
     return found
 
 
+def weather_faults(tables, results):
+    """The ways the Weather tab's two tables fail to match the knock-out's scores and the clues the model was given, as a list of phrases. An empty list means none."""
+    places, weather, hourly = tables["places.csv"], tables["weather.csv"], tables["hourly.csv"]
+    scores, points, features = results["weather"]
+    full = results["model"].loc["gbm", "mae"]
+    found = []
+    if sorted(places["place"]) != sorted(PLACES.values()) or list(places["rank"]) != list(range(1, len(PLACES) + 1)):
+        found.append("places.csv does not hold the six places once each, ranked 1 to 6")
+    if not ((100 * (places["mae_without"] / full - 1) - places["rise_percent"]).abs() <= NEAR).all():
+        found.append("places.csv has a rise that is not measured against the model's saved error. Rerun python -m src.models.knockout")
+    if not places["rise_percent"].is_monotonic_decreasing or (places["dot_size"] < 0).any():
+        found.append("places.csv is not in order of rise, or has a dot smaller than nothing")
+    hours = hourly["time"].drop_duplicates().reset_index(drop=True)
+    whole = weather[list(om.VARIABLES)].notna().all().all() and weather["place"].nunique() == len(PLACES)
+    if not whole or not all(part["time"].reset_index(drop=True).equals(hours) for _, part in weather.groupby("place")):
+        found.append("weather.csv does not hold every hour of the test days once for each of the six places, with no blanks. "
+                     "features is not the table the forecasts were made from")
+    else:
+        seen = features.reindex(pd.DatetimeIndex(hours))
+        apart = max(abs(weather.loc[weather["place"] == PLACES[name], variable].mean() - seen[f"{name}_{variable}"].mean())
+                    for name in points["name"] for variable in om.VARIABLES)
+        if apart > CLOSE:
+            found.append("weather.csv does not hold the forecasts that features holds for each place")
+    return found
+
+
 def as_text(table):
     """The table with its moments as text that Tableau reads without being told: 2026-03-14 for a day, 2026-03-14 13:00:00 for a time."""
     out = table.copy()
@@ -276,13 +343,16 @@ def save(tables, folder=OUT):
 
 
 def export(results, profits, forecasts, plans, made, scores, folder=OUT):
-    """Build the nine tables, check them against the saved results, and only then write them. Returns one line per file."""
+    """Build the eleven tables, check them against the saved results, and only then write them. Returns one line per file."""
     daily, old, mix = results["market"]
+    knocked, points, features = results["weather"]
     tables = {"daily.csv": daily_table(profits, forecasts), "hourly.csv": hourly_table(forecasts),
               "ladder.csv": ladder_table(results["ablation"]), "live.csv": live_table(made, scores),
               "plans.csv": plans_table(plans), "builder.csv": builder_table(results["builder"]),
               "price_days.csv": mk.price_days(daily, old), "price_months.csv": mk.price_months(daily),
-              "generation.csv": mk.generation_table(mix)}
+              "generation.csv": mk.generation_table(mix),
+              "places.csv": places_table(knocked, points, results["model"].loc["gbm", "mae"]),
+              "weather.csv": weather_table(features.reindex(forecasts.index), points)}
     wrong = faults(tables, results, scores)
     assert not wrong, "the export does not match the saved results:\n  " + "\n  ".join(wrong)
     return save(tables, folder)
@@ -298,6 +368,7 @@ def main():
     assert not wrong, "the saved results do not belong together:\n  " + "\n  ".join(wrong)
     results["builder"] = bld.read_scores()                         # Step 15's results join the others here, for the export alone
     results["market"] = mk.read_tables(engine)                     # and so do Step 16's prices and mix
+    results["weather"] = (ko.read_scores(), pd.read_csv(ko.POINTS), rp.read_features(engine))      # and Step 17's scores, places and clues
     forecasts = bat.read_forecasts(engine)
     needed = [TARGET, *FORECASTS]
     assert set(needed) <= set(forecasts.columns), f"forecasts has no column called: {sorted(set(needed) - set(forecasts.columns))}"
@@ -313,6 +384,8 @@ def main():
     daily, old, mix = results["market"]
     print(f"note: the Market tab has prices to {daily.index[-1].date()}, older prices from {old.index[0].date()} to {old.index[-1].date()}, "
           f"and CBS's mix to {mix.index[-1]:%B %Y}")
+    knocked = results["weather"][0]
+    print(f"note: the knock-out ranks {PLACES[knocked.index[0]]} first, with a rise of {knocked['rise_percent'].iloc[0]:.1f}%")
     if len(made):
         print(f"note: the live record in {LIVE}/ has {len(made)} days, from {made.index[0].date()} to {made.index[-1].date()}, "
               f"and {len(scores)} of them are marked")
