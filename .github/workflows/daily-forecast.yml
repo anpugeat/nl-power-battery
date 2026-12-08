@@ -1,12 +1,12 @@
 name: daily-forecast
 
 on:
-  schedule:                          # UTC. In winter: 09:45, 10:15, 10:45 and 11:15 Amsterdam time
+  workflow_dispatch:                 # how the job starts on time: a timer in Google Apps Script presses this near 10:00, 10:30 and 11:00 Amsterdam time
+  schedule:                          # GitHub's own clock, in UTC, kept as a spare. In December 2026 it started these about eight hours late
     - cron: "45 8 * * *"
     - cron: "15 9 * * *"
     - cron: "45 9 * * *"
     - cron: "15 10 * * *"
-  workflow_dispatch:                 # adds a "Run workflow" button on the Actions page
 
 permissions:
   contents: write                    # the job may commit to this repository, and nothing more
@@ -43,3 +43,11 @@ jobs:
             git pull --rebase
             git push
           fi
+      - name: Copy the record to the Google Sheet
+        if: always()                 # after the commit, whatever happened before it
+        continue-on-error: true      # the committed forecast is the record and the sheet is a copy. A sheet that cannot be reached never fails the job
+        run: python -m src.live.sheet
+        env:
+          ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+          LIVE_SHEET_ID: ${{ secrets.LIVE_SHEET_ID }}

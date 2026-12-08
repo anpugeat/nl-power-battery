@@ -1,6 +1,7 @@
-# What the scheduled job on GitHub installs: only the libraries the live forecast imports.
+# What the scheduled job on GitHub installs: only the libraries the live forecast and the copy to the Google Sheet import.
 # Every version matches requirements.txt. When one is upgraded there, change it here too.
 entsoe-py==1.0.0
+gspread==6.2.1
 holidays==0.109
 lightgbm==4.7.0
 numpy==2.5.5
