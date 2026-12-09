@@ -43,9 +43,30 @@ def test_a_stage_that_fails_stops_the_ones_after_it(capsys):
 
 def test_the_real_stages_follow_the_data_and_every_one_can_be_found():
     assert [name for name, module in pipe.STAGES] == ["prices", "weather and load", "features", "baselines", "model",
-                                                     "battery", "what-if", "write-up"]
+                                                     "battery", "what-if", "write-up", "market", "plans", "builder",
+                                                     "knock-out", "export", "checks"]
     for name, module in pipe.STAGES:
         assert importlib.util.find_spec(module) is not None, f"the {name} stage names a module that does not exist: {module}"
+    assert len({module for name, module in pipe.STAGES}) == len(pipe.STAGES)      # no command runs twice
+
+
+def test_every_dashboard_stage_runs_after_the_stages_it_reads_from():
+    reads = {"market": ["prices"],                                 # the daily prices the Market tab draws beside the older ones
+             "plans": ["battery"],                                 # the hourly plans, and the profits they must add up to
+             "builder": ["what-if"],                               # the runs the two share, which must agree
+             "knock-out": ["model"],                               # the frozen model and the error Step 6 saved for it
+             "export": ["baselines", "model", "battery", "what-if", "market", "plans", "builder", "knock-out"],
+             "checks": ["write-up", "export"]}                     # the README's figures, and the files Tableau reads
+    place = {name: number for number, (name, module) in enumerate(pipe.STAGES)}
+    for stage, earlier in reads.items():
+        for name in earlier:
+            assert place[name] < place[stage], f"the {stage} stage runs before the {name} stage, which it reads from"
+    assert pipe.STAGES[-1] == ("checks", "src.report.checks")      # nothing is written after the check sheet
+
+
+def test_the_morning_job_and_its_sheet_are_not_stages():
+    modules = [module for name, module in pipe.STAGES]
+    assert not [module for module in modules if module.startswith("src.live")]    # they belong to the daily job on GitHub
 
 
 def test_nothing_runs_until_the_model_is_frozen(tmp_path, monkeypatch):

@@ -456,8 +456,7 @@ def test_a_market_table_with_a_hole_in_it_is_named():
     assert tab.market_faults(good, results) == []
     broken = {
         "price_days.csv does not have 24 prices for each day": {"price_days.csv": shown.iloc[1:]},
-        "price_days.csv skips a day, or does not end on the last day of prices_daily": {
-            "price_days.csv": shown[shown["day"] != "2025-02-10"]},
+        "price_days.csv does not hold the very days of prices_daily, from the first day shown to the last": {            "price_days.csv": shown[shown["day"] != "2025-02-10"]},
         "price_days.csv has a day year before that is not 364 days back, or a price without its day": {
             "price_days.csv": shown.assign(day_year_before=shown["day"] - pd.Timedelta(days=365))},
         "price_days.csv has a day ten years before that is not 3654 days back, or a price without its day": {
@@ -479,6 +478,24 @@ def test_a_market_table_with_a_hole_in_it_is_named():
     early = {**results, "market": (daily, old.loc[:"2015-03-31"], mix)}                # the older prices end before 8 April 2015
     assert tab.market_faults(good, early) == ["the older prices stop on 2015-03-31, before the day ten years before the last stored "
                                               "day. Rerun python -m src.ingest.market"]
+
+
+def test_a_day_entsoe_has_no_prices_for_is_in_neither_market_file_and_that_is_no_fault():
+    gone = pd.Timestamp("2025-03-20")                                                   # no prices that day, so no test day 1, 2, 3 or 7 days after it either
+    forecasts = make_forecasts(missing=("2025-03-20", "2025-03-21", "2025-03-22", "2025-03-23", "2025-03-27"))
+    profits = make_profits(forecasts)
+    made, scores = make_live()
+    results = make_results(profits, forecasts)
+    daily, old, mix = results["market"]
+    holed = {**results, "market": (daily.drop(gone), old, mix)}
+    tables = {**make_tables(profits, forecasts, made, scores), "price_days.csv": mk.price_days(daily.drop(gone), old),
+              "price_months.csv": mk.price_months(daily.drop(gone))}
+    assert tab.faults(tables, holed, scores) == []
+    shown, months = tables["price_days.csv"], tables["price_months.csv"]
+    assert gone not in set(shown["day"]) and shown["day"].nunique() == (daily.index >= "2025-01-01").sum() - 1
+    assert list(months["full_month"]) == [True, True, True, False]                      # March is over, with or without that day
+    assert tab.market_faults(tables, results) == [                                      # and against a prices_daily that has the day, it is a fault
+        "price_days.csv does not hold the very days of prices_daily, from the first day shown to the last"]
 
 
 def test_the_market_tab_and_the_forecast_tab_must_show_one_price_for_one_hour():
