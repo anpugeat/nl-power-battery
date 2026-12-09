@@ -1,4 +1,4 @@
-"""The whole project in one command: run every stage in order, from fresh prices to the write-up.
+"""The whole project in one command: run every stage in order, from fresh prices to the write-up, the dashboard's files and their check sheet.
 
 Run with:  python -m src.pipeline
 """
@@ -15,6 +15,12 @@ STAGES = (                                    # each stage and the module whose 
     ("battery", "src.dispatch.battery"),
     ("what-if", "src.doe.whatif"),
     ("write-up", "src.report.writeup"),
+    ("market", "src.ingest.market"),          # from here on, the dashboard: each stage reads what the stages above it have saved
+    ("plans", "src.dispatch.plans"),
+    ("builder", "src.doe.builder"),
+    ("knock-out", "src.models.knockout"),
+    ("export", "src.report.tableau"),
+    ("checks", "src.report.checks"),
 )
 SETTINGS = "config/model.json"                # Step 6's lock: without it the model stage would choose settings, not forecast
 

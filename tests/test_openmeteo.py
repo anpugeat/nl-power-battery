@@ -64,3 +64,42 @@ def test_load_pull_resumes_after_a_failure(tmp_path):
     load = read_load("NL", folder=tmp_path)
     assert load.isna().sum() == 0
     assert str(load.index.tz) == "UTC"
+
+
+class DatedClient:
+    """Stand-in for ENTSO-E on one day: it knows the forecasts up to the end of the day after, as the real service does, and counts what it is asked. It can be made to fail."""
+
+    def __init__(self, today, fails=False):
+        self.until, self.fails, self.asked = pd.Timestamp(today, tz="Europe/Amsterdam") + pd.Timedelta(days=2), fails, []
+
+    def query_load_forecast(self, zone, start, end):
+        self.asked.append(f"{start:%Y-%m}")
+        if self.fails:
+            raise requests.ConnectionError("dropped")
+        index = pd.date_range(start, min(end, self.until), freq="15min", inclusive="left")
+        return pd.DataFrame({"Forecasted Load": 10000.0}, index=index)
+
+
+def last_hour(folder):
+    """The last hour of the saved NL forecasts, on the Amsterdam clock."""
+    return str(read_load("NL", folder=folder).index[-1].tz_convert("Europe/Amsterdam"))
+
+
+def test_a_month_saved_before_it_was_over_is_fetched_again_and_a_whole_month_is_not(tmp_path, capsys):
+    pull_load(DatedClient("2024-06-22"), "NL", "2024-05-01", "2024-06-01", folder=tmp_path, pause=0)      # a run on 22 June: the forecasts end with the 23rd
+    assert last_hour(tmp_path) == "2024-06-23 23:00:00+02:00"
+    later = DatedClient("2024-07-09")
+    pull_load(later, "NL", "2024-05-01", "2024-06-01", folder=tmp_path, pause=0)                          # a run in July, when June is over
+    assert later.asked == ["2024-06"]                                                                      # June stops short and is fetched again. May is whole and is left alone
+    assert "note: NL 2024-06 stops before the month's end. It is fetched again" in capsys.readouterr().out
+    assert last_hour(tmp_path) == "2024-06-30 23:00:00+02:00" and read_load("NL", folder=tmp_path).isna().sum() == 0
+    again = DatedClient("2024-07-10")
+    pull_load(again, "NL", "2024-05-01", "2024-06-01", folder=tmp_path, pause=0)
+    assert again.asked == [] and capsys.readouterr().out == ""                                             # a month that is saved whole is never fetched twice
+
+
+def test_a_second_fetch_that_fails_keeps_what_was_saved(tmp_path):
+    pull_load(DatedClient("2024-06-22"), "NL", "2024-06-01", "2024-06-01", folder=tmp_path, pause=0)
+    down = DatedClient("2024-07-09", fails=True)
+    pull_load(down, "NL", "2024-06-01", "2024-06-01", folder=tmp_path, pause=0)
+    assert down.asked == ["2024-06"] and last_hour(tmp_path) == "2024-06-23 23:00:00+02:00"               # asked, failed, and the 23 days are still there

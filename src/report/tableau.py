@@ -265,8 +265,8 @@ def market_faults(tables, results):
     days = shown["day"].drop_duplicates()
     if (shown.groupby("day")["hour"].nunique() != 24).any() or len(shown) != 24 * len(days) or shown["price"].isna().any():
         found.append("price_days.csv does not have 24 prices for each day")
-    if len(days) != (days.max() - days.min()).days + 1 or days.max() != daily.index[-1]:
-        found.append("price_days.csv skips a day, or does not end on the last day of prices_daily")
+    if set(days) != set(daily.index[daily.index >= pd.Timestamp(mk.FIRST_SHOWN)]):     # a day ENTSO-E has no prices for is in neither
+        found.append("price_days.csv does not hold the very days of prices_daily, from the first day shown to the last")
     for name, back in (("year_before", mk.YEAR_BACK), ("ten_years_before", mk.TEN_YEARS_BACK)):
         then, price = shown[f"day_{name}"], shown[f"price_{name}"]
         if not ((shown["day"] - then).dropna().dt.days == back).all() or (then.isna() != price.isna()).any():

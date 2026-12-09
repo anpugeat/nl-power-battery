@@ -152,6 +152,24 @@ def test_a_month_that_ends_on_its_last_day_is_a_full_month():
     assert len(table) == 13 and table["full_month"].all() and table["month"].iloc[-1] == pd.Timestamp("2026-11-01")
 
 
+def test_a_day_without_prices_does_not_turn_a_month_that_is_over_into_the_month_so_far():
+    daily = make_daily("2024-01-01", "2026-12-08").drop(pd.Timestamp("2026-11-21"))       # ENTSO-E has no prices for 21 November 2026
+    table = mk.price_months(daily)
+    assert list(table["month"]) == list(pd.date_range("2025-12-01", "2026-12-01", freq="MS"))
+    assert list(table["full_month"]) == [True] * 12 + [False]                           # November is over. Only December is the month so far
+    november = daily.loc["2026-11-01":"2026-11-30"]
+    assert len(november) == 29 and np.isclose(table["price_mean"].iloc[-2], november.to_numpy().mean())    # the average of the days it has
+
+
+def test_a_day_without_prices_is_not_among_the_days_shown_and_leaves_a_blank_a_year_later():
+    gone = pd.Timestamp("2025-03-01")
+    table = mk.price_days(make_daily("2024-01-01", "2026-03-31").drop(gone), make_daily("2015-01-05", "2016-12-31"))
+    assert gone not in set(table["day"]) and table["day"].nunique() == 455 - 1 and (table.groupby("day").size() == 24).all()
+    later = table[table["day"] == gone + pd.Timedelta(days=mk.YEAR_BACK)]               # 28 February 2026, whose day a year earlier is the missing one
+    assert len(later) == 24 and later["price"].notna().all()
+    assert later["price_year_before"].isna().all() and later["day_year_before"].isna().all() and (later["year_before_text"] == "").all()
+
+
 def test_no_month_is_shown_that_the_day_viewer_cannot_open():
     table = mk.price_months(make_daily("2024-01-01", "2025-04-09"))               # a click on a month opens its first day
     assert list(table["month"]) == list(pd.date_range("2025-01-01", "2025-04-01", freq="MS")) and list(table["full_month"]) == [True] * 3 + [False]

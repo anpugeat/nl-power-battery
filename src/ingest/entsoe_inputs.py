@@ -11,6 +11,12 @@ def hourly_utc(table):
     return table.tz_convert("UTC").resample("h").mean()
 
 
+def saved_whole(file, month_end):
+    """Whether a saved month reaches the month's last hour. A file that was saved while the month was still running does not."""
+    stamps = pd.read_csv(file, index_col=0).index
+    return len(stamps) > 0 and pd.Timestamp(stamps[-1]) >= month_end - pd.Timedelta(hours=1)
+
+
 def pull_load(client, zone, first_month, last_month, folder="data/raw/load", pause=1.0):
     """Fetch the load forecast one month at a time, saving each month and skipping finished ones."""
     folder = Path(folder)
@@ -19,8 +25,10 @@ def pull_load(client, zone, first_month, last_month, folder="data/raw/load", pau
     for month in pd.date_range(first_month, last_month, freq="MS", tz="Europe/Amsterdam"):
         file = folder / f"{zone}_{month:%Y-%m}.csv"
         month_end = month + pd.DateOffset(months=1)
-        if file.exists() and month_end <= now:  # a finished month is never fetched twice
-            continue
+        if file.exists() and month_end <= now:
+            if saved_whole(file, month_end):    # a month that is over and saved whole is never fetched twice
+                continue
+            print(f"note: {zone} {month:%Y-%m} stops before the month's end. It is fetched again")
         try:
             client.query_load_forecast(zone, start=month, end=month_end).to_csv(file)
         except requests.RequestException as error:

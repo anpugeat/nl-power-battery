@@ -75,19 +75,9 @@ def read_prices(years, folder=RAW):
     return raw[~raw.index.duplicated()].sort_index()
 
 
-def whole_days(hourly):
-    """Split hourly prices into the Amsterdam days that have every hour and the days that lack one. Returns the prices of the whole days, and the other days as a list."""
-    local = hourly.tz_convert(TZ)
-    day = local.index.normalize()
-    have = local.groupby(day).count()
-    hours = (have.index + pd.DateOffset(days=1) - have.index) / pd.Timedelta(hours=1)       # 23, 24 or 25: the clock changes twice a year
-    lacking = have.index[have.to_numpy() < hours]
-    return hourly[~day.isin(lacking)], [moment.tz_localize(None) for moment in lacking]
-
-
 def old_daily(raw):
     """One row per whole Amsterdam day of the older prices and one column per hour, made by Step 2's own functions. Returns the table, and the days left out because they lack an hour."""
-    kept, lacking = whole_days(px.to_hourly(raw))
+    kept, lacking = px.whole_days(px.to_hourly(raw))
     return px.to_daily(kept), lacking
 
 
@@ -119,13 +109,13 @@ def price_days(daily, old, first=FIRST_SHOWN):
 
 
 def price_months(daily, months=MONTHS_SHOWN, first=FIRST_SHOWN):
-    """One row per month for the latest months the Market tab can show: the average of the month's hourly prices, and whether the month is complete."""
+    """One row per month for the latest months the Market tab can show: the average of the hourly prices of the month's stored days, and whether the month is over. A day that ENTSO-E has no prices for does not make a month that is over into the month so far."""
     daily = daily[daily.index >= pd.Timestamp(first)]       # a click on a month opens its first day, so that day must be one the tab can show
     month = daily.index.to_period("M")
-    table = pd.DataFrame({"price_mean": daily.mean(axis=1).groupby(month).mean(), "days": daily.groupby(month).size()}).tail(months)
-    starts = table.index.to_timestamp()
-    return pd.DataFrame({"month": starts, "price_mean": table["price_mean"].to_numpy(),
-                         "full_month": table["days"].to_numpy() == starts.days_in_month.to_numpy()})
+    means = daily.mean(axis=1).groupby(month).mean().tail(months)
+    starts = means.index.to_timestamp()
+    return pd.DataFrame({"month": starts, "price_mean": means.to_numpy(),
+                         "full_month": (starts + pd.offsets.MonthEnd(0)).to_numpy() <= daily.index[-1].to_datetime64()})
 
 
 def pull_cbs(folder=RAW, get=None):
@@ -248,6 +238,9 @@ def main():
     none = shown.loc[shown["day_ten_years_before"].isna(), "day"].drop_duplicates()
     print(f"note: the Market tab can show {shown['day'].nunique()} days, from {shown['day'].min().date()} to {shown['day'].max().date()}. "
           f"{len(none)} of them have no day ten years earlier on record")
+    gone = pd.date_range(shown["day"].min(), shown["day"].max(), freq="D").difference(shown["day"])
+    if len(gone):
+        print(f"note: prices_daily has no prices for these days in between, so the Market tab steps over them: {', '.join(str(day.date()) for day in gone)}")
     print(f"note: CBS's mix covers {len(mix)} months, from {mix.index[0]:%B %Y} to {mix.index[-1]:%B %Y}. The latest year covers {months['covered'].iloc[0]}")
     if unfinished:
         print(f"note: CBS's newest months have no figures yet and are left out: {', '.join(f'{month:%B %Y}' for month in unfinished)}")
