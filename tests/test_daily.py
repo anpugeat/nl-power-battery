@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 import src.backtest.replay as rp
 import src.dispatch.battery as bat
@@ -72,6 +73,19 @@ def make_ask(world):
         return weather.filter(like=name).loc[start:f"{end} 23:00"].set_axis(om.VARIABLES, axis=1).rename_axis("time")
 
     return ask, asked
+
+
+def make_slow(ask, failures=1, error=requests.ReadTimeout):
+    """A source on a bad morning: its first answers fail, and after that it answers as usual. Also the list of what it was asked."""
+    calls = []
+
+    def slow(*details):
+        calls.append(details)
+        if len(calls) <= failures:
+            raise error("no answer")
+        return ask(*details)
+
+    return slow, calls
 
 
 def make_page():
@@ -149,6 +163,47 @@ def test_weather_is_asked_for_every_point_and_named_as_in_step_3():
     assert weather.index.is_unique and weather.index.is_monotonic_increasing
     assert weather.index.max() == pd.Timestamp("2026-03-30 23:00", tz="UTC")      # past the end of the Amsterdam day
     pd.testing.assert_frame_equal(weather, world[2].loc[:"2026-03-30 23:00"], check_names=False, check_freq=False)
+
+
+def test_a_source_that_answers_is_asked_once_and_nothing_is_said(capsys):
+    slow, calls = make_slow(lambda *details: "answer", failures=0)
+    assert live.patiently(slow, 52.1, 5.2, wait=0) == "answer"
+    assert calls == [(52.1, 5.2)] and capsys.readouterr().out == ""
+
+
+def test_a_source_that_does_not_answer_is_asked_again_after_a_wait(monkeypatch, capsys):
+    naps = []
+    monkeypatch.setattr(live.time, "sleep", naps.append)                           # so the test does not wait for real
+    slow, calls = make_slow(lambda *details: "answer", failures=2)
+    assert live.patiently(slow, 52.1, 5.2) == "answer"
+    assert calls == [(52.1, 5.2)] * 3                                             # the same question each time
+    assert naps == [live.WAIT, live.WAIT] == [20, 20]
+    assert capsys.readouterr().out.splitlines() == ["note: a source did not answer (ReadTimeout). Try 2 of 3 in 20 seconds",
+                                                    "note: a source did not answer (ReadTimeout). Try 3 of 3 in 20 seconds"]
+
+
+def test_after_the_last_try_the_failure_is_passed_on():
+    slow, calls = make_slow(lambda *details: "answer", failures=99)
+    with pytest.raises(requests.ReadTimeout):                                     # main() turns this into its plain note, as before
+        live.patiently(slow, 52.1, 5.2, wait=0)
+    assert len(calls) == live.TRIES == 3
+
+
+def test_an_answer_in_the_wrong_shape_is_not_asked_for_again():
+    slow, calls = make_slow(lambda *details: "answer", failures=99, error=KeyError)
+    with pytest.raises(KeyError):                                                 # a fault in the answer is not a slow morning
+        live.patiently(slow, 52.1, 5.2, wait=0)
+    assert len(calls) == 1
+
+
+def test_one_slow_answer_no_longer_costs_the_morning():
+    world = make_world()
+    ask, asked = make_ask(world)
+    slow, calls = make_slow(ask, failures=1)
+    weather = live.fetch_weather(world[3], pd.Timestamp("2025-12-01"), DAY, ask=slow, pause=0, wait=0)
+    assert len(calls) == 3 * 2 + 1 and len(asked) == 3 * 2                        # one piece asked for twice, none missing
+    pd.testing.assert_frame_equal(weather, world[2].loc[:"2026-03-30 23:00"], check_names=False, check_freq=False)
+    
 
 def test_the_table_ends_with_the_day_and_only_its_price_is_blank():
     table = live.live_table(*known_on(make_world(), DAY), DAY)

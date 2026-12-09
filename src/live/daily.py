@@ -29,6 +29,8 @@ SCORES = "scores.csv"                         # the scoreboard, one line per sco
 SUMMARY = "summary.txt"                       # the scoreboard in words
 ZONES = {"NL": "load_fc_nl", "DE_LU": "load_fc_de"}    # the load forecasts to fetch, and the column each one becomes
 MIN_DAYS = 28                                 # the fewest days of history the model may learn from
+TRIES = 3                                     # how often a weather request is made before the morning gives up on it
+WAIT = 20                                     # the seconds between two tries
 
 def delivery_day(now):
     """The day being forecast: tomorrow, by the Amsterdam clock."""
@@ -64,13 +66,25 @@ def fetch_load(client, first, day, zones=ZONES):
                          for zone, column in zones.items()})
 
 
-def fetch_weather(points, first, day, ask=om.past_forecast, pause=1.0):
+def patiently(ask, *details, tries=TRIES, wait=WAIT):
+    """Ask a source, and ask again if it does not answer. The failure of the last try is passed on."""
+    for attempt in range(1, tries + 1):
+        try:
+            return ask(*details)
+        except requests.RequestException as error:
+            if attempt == tries:
+                raise
+            print(f"note: a source did not answer ({type(error).__name__}). Try {attempt + 1} of {tries} in {wait} seconds")
+            time.sleep(wait)
+
+
+def fetch_weather(points, first, day, ask=om.past_forecast, pause=1.0, wait=WAIT):
     """The weather forecasts as they stood 48 hours ahead, for every point, from the first day to the end of the delivery day."""
     tables = []
     for point in points.itertuples():
         pieces = []
         for start, end in om.chunks(first, day):
-            pieces.append(ask(point.lat, point.lon, start, end))
+            pieces.append(patiently(ask, point.lat, point.lon, start, end, wait=wait))
             time.sleep(pause)
         tables.append(pd.concat(pieces).add_prefix(f"{point.name}_"))
     return pd.concat(tables, axis=1)
