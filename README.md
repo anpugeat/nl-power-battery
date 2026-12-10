@@ -1,6 +1,6 @@
 # Dutch power forecast: How to make money with your own battery
 
-Did you know that the power grid in the Netherlands sort of operates like a stock market? I only recently found out. If you have a means of power storage, like a battery, you can tell the grid at what times you intend to buy, or sell electricity. The market for tomorrow, i.e. when you will choose to buy and sell power, closes at midday today. Therefore, in order to make money, we need to be able to predict the highs and lows of energy prices for tomorrow, today!
+Did you know that the power grid in the Netherlands sort of operates like a stock market? I only recently found out too. If you have a means of power storage, like a battery, you can tell the grid at what times you intend to buy, or sell electricity. The market for tomorrow, i.e. when you will choose to buy and sell power, closes at midday today. Therefore, in order to make money, we need to be able to predict the highs and lows of energy prices for tomorrow, today!
 
 Let's see if we can make some money with our own hypothetical battery: sell high, and buy low!
 
