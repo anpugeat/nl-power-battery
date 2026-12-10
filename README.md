@@ -1,107 +1,82 @@
-# Dutch power price forecast and battery dispatch
+# Dutch power forecast: How to make money with your own battery
 
-Does a better price forecast earn a battery more money? Three forecasts of tomorrow's Dutch electricity prices each plan a battery, and every plan is paid at the real prices.
+Did you know that the power grid in the Netherlands sort of operates like a stock market? I only recently found out. If you have a means of power storage, like a battery, you can tell the grid at what times you intend to buy, or sell electricity. The market for tomorrow, i.e. when you will choose to buy and sell power, closes at midday today. Therefore, in order to make money, we need to be able to predict the highs and lows of energy prices for tomorrow, today!
 
-| <!--capture_gbm-->93%<!--/--> | <!--per_year_gbm-->EUR 78,701<!--/--> | <!--lead_over_naive-->EUR 5,165<!--/--> | <!--live_since-->not yet<!--/--> |
-| :---: | :---: | :---: | :---: |
-| of the perfect profit, planned from my forecast | profit a year, 1 MW and 2 MWh battery | a year more than planning from last week's prices | first live forecast |
+Let's see if we can make some money with our own hypothetical battery: sell high, and buy low!
 
-![Running total of profit for the four players](reports/writeup_profit.png)
+## The Results
 
-- **What was built.** A forecast of tomorrow's Dutch electricity prices, made each morning from weather, demand and past prices, and a planner that uses it to decide when a battery should buy and sell.
-- **What was found.** Planned from my forecast, the battery kept <!--capture_gbm-->93%<!--/--> of the profit that perfect foresight would have made. The textbook method kept <!--capture_lear-->93%<!--/--> and same-as-last-week kept <!--capture_naive-->86%<!--/-->.
-- **Next steps.** Use fresher weather forecasts. Mine are 48 hours old, and on the practice period the largest single gain came from adding <!--best_clue-->the weather forecast<!--/-->, which cut the error by <!--best_clue_gain-->35%<!--/-->.
+Our model takes in a multitude of data sources: historical energy prices, what day it is, energy load forecasts, and weather forecasts for wind, sun, and temperature - training itself every day using data from the last 364 days.
 
-[One-page summary](SUMMARY.md) · [Live record](live/) · [Figures](reports/writeup_facts.md)
+After training our model, we gave our model a battery (1 MW and 2 MWh), and simulated its profits from 1 Jan 2025 up until 8 Dec 2026, and our model made, across that time:
 
-## Results
+| a 92% share                                         | EUR 79,338                                  | EUR 5,177                                                     | 10 Dec 2026         |
+| :-------------------------------------------------: | :-----------------------------------------: | :-----------------------------------------------------------: | :-----------------: |
+| of the perfect profit (if you came from the future) | profit a year, for a 1 MW and 2 MWh battery | a year more than buying / selling based on last week's prices | first live forecast |
 
-<!-- scoreboard:start -->
+The profits you see above may be true across 1 Jan 2025 to 8 Dec 2026 (time of writing this README), but the model is automated to run daily, and has likely continued publishing figures up until today on my live dashboard.
+
+## The Live Dashboard
+
+I've spent a lot of time creating a beautiful live dashboard in Tableau, and would appreciate a visit. It offers unique visualisations, including about the energy market, the model's weather forecast sources, hypothetical battery conditions (wear, efficiency, fills per day), and much more.
+
+The dashboard is updated daily, with the model's pipeline fully automated using Google sheets and Github actions. Click the picture to see more!
+
+![Dashboard screenshot](DASHBOARD.png)
+
+## Comparisons: The Textbook model
+
+Here, we compare our model's performance against what is seen as the "textbook" model, the LEAR benchmark (Lago et al., 2021). 
+
+**Last 90 days:** 85 test days, 10 Sep 2026 to 8 Dec 2026, 5 skipped for missing data from ENTSO-E.
+
 | Who plans the battery | Forecast error (naive = 100%) | Cheapest and dearest hours found | Profit a year | Share of the perfect profit |
 | --- | --- | --- | --- | --- |
-| Perfect foresight | 0% | 100% | EUR&nbsp;85,038 | ██████████&nbsp;100% |
-| **This model (gbm)** | **48%** | **78%** | **EUR&nbsp;78,701** | **█████████&nbsp;93%** |
-| Textbook method (lear) | 51% | 76% | EUR&nbsp;79,066 | █████████&nbsp;93% |
-| Same as last week (naive) | 100% | 69% | EUR&nbsp;73,536 | █████████&nbsp;86% |
+| Perfect foresight | 0% | 100% | EUR 104,686 | ██████████ 100% |
+| **My model (gbm)** | **51%** | **72%** | **EUR 93,376** | **█████████ 89%** |
+| Textbook method (lear) | 47% | 72% | EUR 92,119 | █████████ 88% |
+| Same as last week (naive) | 100% | 65% | EUR 89,748 | █████████ 86% |
 
-688 test days, 1 January 2025 to 19 November 2026. Days skipped for missing data: 0. Every plan was made the day before and paid at the real price. Average error in EUR per MWh: gbm 17.15, lear 18.27, naive 35.50.
-<!-- scoreboard:end -->
+**All of 2026:** 337 test days, 1 Jan 2026 to 8 Dec 2026, 5 skipped for missing data from ENTSO-E. 
 
-### What the battery's size and costs do to the result
-
-Each row changes one thing from its low to its high value. The figure is the change in profit a year for a 1 MW battery, averaged over every combination of the other four. All 32 combinations were played over every test day.
-
-<!-- factors:start -->
-| What changes | Profit a year changes by | 90% interval |
-| --- | --- | --- |
-| From 1 to 4 hours of storage | +EUR&nbsp;73,723 | +EUR&nbsp;66,699 to +EUR&nbsp;80,959 |
-| From EUR 0 to EUR 20 of wear per MWh moved | -EUR&nbsp;39,709 | -EUR&nbsp;40,844 to -EUR&nbsp;38,484 |
-| From 80% to 92% efficiency | +EUR&nbsp;14,477 | +EUR&nbsp;13,472 to +EUR&nbsp;15,533 |
-| From the same-as-last-week forecast to my model | +EUR&nbsp;7,012 | +EUR&nbsp;6,005 to +EUR&nbsp;8,376 |
-| From 1 to 2 fills a day | +EUR&nbsp;5,177 | +EUR&nbsp;4,310 to +EUR&nbsp;5,980 |
-<!-- factors:end -->
-
-Going from the same-as-last-week forecast to mine is worth <!--effect_forecast-->EUR 7,012<!--/--> a year on average across those batteries (90% interval <!--effect_low_forecast-->EUR 6,005<!--/--> to <!--effect_high_forecast-->EUR 8,376<!--/-->).
-
-### Live record
-
-[![Daily forecast](https://github.com/YOUR-GITHUB-NAME/nl-power-battery/actions/workflows/daily-forecast.yml/badge.svg)](https://github.com/YOUR-GITHUB-NAME/nl-power-battery/actions/workflows/daily-forecast.yml)
-
-<!-- live:start -->
-The live record starts once the first live forecast has been scored.
-<!-- live:end -->
-
-Every file in [`live/`](live/) was committed by the scheduled job before the auction closed. The commit history shows when each one arrived.
+| Who plans the battery | Forecast error (naive = 100%) | Cheapest and dearest hours found | Profit a year | Share of the perfect profit |
+| --- | --- | --- | --- | --- |
+| Perfect foresight | 0% | 100% | EUR 97,999 | ██████████ 100% |
+| **My model (gbm)** | **52%** | **78%** | **EUR 91,314** | **█████████ 93%** |
+| Textbook method (lear) | 53% | 78% | EUR 91,195 | █████████ 93% |
+| Same as last week (naive) | 100% | 69% | EUR 85,468 | █████████ 87% |
 
 ## Method
 
-```mermaid
-flowchart LR
-    data["Prices, weather, load"] --> clues["Clues known the day before"]
-    clues --> forecasts["Three forecasts"]
-    forecasts --> plans["A battery plan for each"]
-    plans --> paid["Paid at the real prices"]
-    paid --> whatif["What-if: 32 batteries"]
-    forecasts --> live["Live forecast every morning"]
-```
+A brief overview of how the model works:
 
-- **Data.** Day-ahead prices and the grid operators' load forecasts come from the ENTSO-E Transparency Platform. Weather forecasts come from Open-Meteo's archive of past forecasts, for six points in the Netherlands and Germany. Everything is hourly and starts in early 2024.
-- **Clues known the day before.** A forecast for a delivery day uses only what had been published by 11:00 Amsterdam time on the day before. Every build of the feature table rebuilds 20 days from cut-down data and stops if a single value differs.
-- **Three forecasts.** `naive` repeats the price of the same hour a week earlier. `lear` is the LEAR model of Lago et al. (2021), a published benchmark, run with the authors' library. `gbm` is my model: gradient-boosted trees (LightGBM) on 30 clues, fitted afresh for every delivery day on at most the 364 days before it. Its settings were chosen on 1 September to 31 December 2024, stored in `config/model.json` and tagged `model-frozen`. The test period starts on <!--first_day-->1 January 2025<!--/--> and was not used to choose anything.
-- **A battery plan for each.** The battery is 1 MW and 2 MWh, keeps 94% of the energy each way, fills once a day, and is empty at the start and end of every day. A solver finds the most profitable plan for each forecast.
-- **Paid at the real prices.** A plan is fixed the day before and paid at the prices that actually cleared. Perfect foresight plans from those real prices, so it is the most any plan could earn.
-- **What-if.** Every combination of two levels of storage duration, efficiency, wear cost, fills a day and forecast, 32 in all, played over every test day. Intervals come from drawing whole weeks again.
-- **Live.** A scheduled job on GitHub forecasts the next day every morning before the auction closes at 12:00, and commits the result to `live/`. A day's file is written once and never changed.
+1. **Pulls data.** Energy prices and load forecasts come from ENTSO-E, i.e. the public data hub of Europe's grid operators. Weather forecasts come from Open-Meteo, for six spots in and around the Netherlands and Germany. Their APIs are free to use.
+2. **Puts on a blindfold.** The market closes at midday, so our model, whether for training or real prices, can only see what was known by 11:00 AM the day before.
+3. **Build our model.** We try out a few different configurations: how many decision trees, how big, etc. across a testing period, and keep the best-performing version. If our model was an athlete, this would be akin to picking out our athlete's height and weight based off of an open tryout.
+4. **Train our model.** For every day, our model learns from the past 364 days of data, in order to guess the prices of each hour for tomorrow. Building on our athlete analogy, this would be like watching a whole year of match footage of our opponent, so that our athlete is well-prepared for tomorrow's opponent.
+5. **Buy low, and sell high.** Based off the price data, we can use an algorithm to pick when to buy and sell power - we assume our battery is 1 MW and 2 MWh, loses 6% of charge when buying and selling, and is filled up once a day.
+6. **Tally our profits.** Based on the times we chose to buy and sell, we tally our profits based on the real prices of that day.
+7. **Repeat.** The same model runs on GitHub actions every morning, and continues the forecast for tomorrow.
 
-## Limits
+**Technical details:**
 
-| Limit | What it could change |
-| --- | --- |
-| **One market.** Only the day-ahead market is traded. | Real batteries also earn in the intraday and balancing markets. Total earnings are understated, and what a forecast is worth there is not measured. |
-| **A small battery in a simple world.** It is assumed too small to move prices, and it pays no grid fees or taxes. | Every euro figure is before fees. A fee charged per MWh would act like the wear cost in the what-if table. |
-| **Assumed battery numbers.** Efficiency, wear and fills a day are assumptions. | The what-if table shows how far each one moves the profit. |
-| **Each day stands alone.** Nothing is stored overnight. | A plan that carried energy from one day into the next could earn more. All four players lose that option alike. |
-| **Old weather.** The weather clues are forecasts made 48 hours ahead. | A trader would use fresher ones, so my model works with a handicap that a real desk would not have. |
-| **A short history.** The data starts in February 2024, and the textbook method has its full year of history only from 17 February 2025. | In the first weeks of the test the textbook method learns from less history than it was designed for. |
-| **Dropped days.** A day with a gap in any input is left out. | Every total leaves out <!--skipped_days-->0<!--/--> days between the first and the last test day. |
+The model is a LightGBM regressor: 600 trees, 15 leaves, L1 loss, and a learning rate of 0.05. It's one model for all 24 hours, with 30 features: price lags of 1, 2, 3, and 7 days, calendar flags, load forecasts for NL and DE, and weather forecasts for the six spots. It's refit every day on a rolling 364-day window (walk-forward), and the settings came from a grid of 12 candidates, scored on 1 Sep 2024 to 31 Dec 2024. The battery plan is a small mixed-integer programme, solved with SciPy.
 
-<details>
-<summary><strong>Run it yourself</strong></summary>
+## What's missing?
 
-```bash
-python -m pytest          # 116 tests: no internet, key or database needed
-python -m src.pipeline    # every stage in order, from fresh prices to this page
-```
+At the end of the day, this is just a hypothetical, and in the real world there are many other factors to consider in terms of net profit.
 
-The pipeline needs Python 3.12, a Postgres database and a free ENTSO-E key in `.env`. The libraries are in `requirements.txt`.
+**A simplified, digital battery:** We don't consider any fees / maintenance costs for the battery. These could definitely cause expenses to build up over time.
 
-</details>
+**Leftover energy**: We assume all energy has to be depleted by end of day. Perhaps a better plan sometimes would be to hold energy until the next day to sell.
 
-<details>
-<summary><strong>Conventions</strong></summary>
+**Old weather:** We only have the free weather forecasts made 48 hours ahead. More recent forecasts would certainly give us stronger predictions.
 
-- Every number on this page is written by `python -m src.report.writeup`: whole tables between marker lines, and single figures inside sentences. To change a number, run the command again.
+**One market only:** With a real battery, you can also likely earn on the intraday and balancing markets. We've only considered the day-before market.
 
-PASTE THE CONVENTION LINES YOU HAVE KEPT SINCE STEP 0 HERE
+## Fine print
 
-</details>
+- All timestamps are stored in UTC. Amsterdam time is used only to define the delivery day and the cut-off.
+- Everything is hourly. Quarter-hour prices are averaged to hourly.
+- The forecast cut-off is 11:00 Amsterdam time on the day before delivery.
+- Price data starts 1 January 2024. Weather data starts 18 February 2024, which is as far back as Open-Meteo's forecasts go. Tuning uses 2024 only. The test period starts 1 January 2025.
