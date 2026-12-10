@@ -20,7 +20,7 @@ The profits you see above may be true across 1 Jan 2025 to 8 Dec 2026 (time of w
 
 I've spent a lot of time creating a beautiful live dashboard in Tableau, and would appreciate a visit. It offers unique visualisations, including about the energy market, the model's weather forecast sources, hypothetical battery conditions (wear, efficiency, fills per day), and much more.
 
-The dashboard is updated daily, with the model's pipeline fully automated using Google sheets and Github actions. Click the picture to see more!
+The dashboard is updated daily, with the model's pipeline fully automated using Google sheets and Github actions. [Click me or the picture below to see more!](https://public.tableau.com/app/profile/alexander.pugeat/viz/Dutchpowerforecastandbattery/Overview)
 
 [![Dashboard screenshot](tableau/DASHBOARD.png)](https://public.tableau.com/app/profile/alexander.pugeat/viz/Dutchpowerforecastandbattery/Overview)
 
