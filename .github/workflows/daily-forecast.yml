@@ -30,6 +30,7 @@ jobs:
       - run: python -m src.live.daily
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
+          PYTHONUNBUFFERED: "1"        # print every line as it happens, so that a run that is cut off still shows where it stood
       - name: Commit what was written
         if: always()                 # also after a failed morning, so a new score is not lost
         run: |
