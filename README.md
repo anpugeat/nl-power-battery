@@ -22,7 +22,7 @@ I've spent a lot of time creating a beautiful live dashboard in Tableau, and wou
 
 The dashboard is updated daily, with the model's pipeline fully automated using Google sheets and Github actions. Click the picture to see more!
 
-[![Dashboard screenshot](tableau/DASHBOARD.png)](https://public.tableau.com/...)
+[![Dashboard screenshot](tableau/DASHBOARD.png)](https://public.tableau.com/app/profile/alexander.pugeat/viz/Dutchpowerforecastandbattery/Overview)
 
 ## Comparisons: The Textbook model
 
