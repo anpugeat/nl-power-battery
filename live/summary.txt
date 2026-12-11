@@ -1,0 +1,1 @@
+Live record: 1 day forecast before the auction closed, from 2026-12-11 to 2026-12-11, with none missed in between. The gbm forecast's error was 5% of the naive forecast's, and its plans captured 80% of what a perfect forecast would have earned. At that rate it earns EUR 7,457 a year more than the naive forecast, for a battery of 1 MW and 2 MWh.
