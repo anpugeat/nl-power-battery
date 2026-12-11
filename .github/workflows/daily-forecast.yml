@@ -2,11 +2,6 @@ name: daily-forecast
 
 on:
   workflow_dispatch:                 # how the job starts on time: a timer in Google Apps Script presses this near 10:00, 10:30 and 11:00 Amsterdam time
-  schedule:                          # GitHub's own clock, in UTC, kept as a spare. In December 2026 it started these about eight hours late
-    - cron: "45 8 * * *"
-    - cron: "15 9 * * *"
-    - cron: "45 9 * * *"
-    - cron: "15 10 * * *"
 
 permissions:
   contents: write                    # the job may commit to this repository, and nothing more
